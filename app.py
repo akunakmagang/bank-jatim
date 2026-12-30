@@ -14,6 +14,8 @@ from statsmodels.tsa.stattools import adfuller
 
 warnings.filterwarnings("ignore")
 
+st.set_page_config(page_title="Dashboard Bank Jatim - Proyeksi Makro", layout="wide")
+
 METODE_MAKRO = ["ARIMA", "SARIMA", "ARIMAX", "SARIMAX", "LOGISTIK", "NAIVE"]
 ARAH_DEFAULT = {
     "GDP": 1,
@@ -25,6 +27,36 @@ ARAH_DEFAULT = {
     "OIL BRENT": -1,
     "UNEMPLOYMENT": -1,
 }
+
+
+def _normalisasi_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out.index = pd.to_datetime(out.index)
+    out = out.sort_index()
+    out = out.apply(pd.to_numeric, errors="coerce").dropna(how="all")
+    return out
+
+
+def _data_contoh() -> pd.DataFrame:
+    idx = pd.date_range("2019-01-01", periods=84, freq="MS")
+    rng = np.random.default_rng(42)
+    cols = list(ARAH_DEFAULT.keys())
+    data = {}
+    for i, c in enumerate(cols):
+        base = 100.0 + i * 10.0 + np.cumsum(rng.normal(0.2, 1.0, len(idx)))
+        data[c] = base
+    return pd.DataFrame(data, index=idx)
+
+
+def muat_data_makro(uploaded_file) -> tuple[pd.DataFrame, str]:
+    if uploaded_file is not None:
+        raw = pd.read_excel(uploaded_file, sheet_name="Data_Bulanan", index_col=0)
+        return _normalisasi_df(raw), f"Upload: {uploaded_file.name}"
+    try:
+        raw = pd.read_excel("makro_bulanan.xlsx", sheet_name="Data_Bulanan", index_col=0)
+        return _normalisasi_df(raw), "Lokal: makro_bulanan.xlsx"
+    except Exception:
+        return _data_contoh(), "Fallback contoh (upload makro_bulanan.xlsx untuk data asli)"
 
 
 def _cari_d(y: pd.Series, max_diff: int = 3):
@@ -104,14 +136,7 @@ def _model_univariat(train: pd.DataFrame, h: int, musiman: bool, cfg: dict):
             continue
         m, order, so, tr = tuned
         f = m.get_forecast(h)
-        out[v] = dict(
-            model=m,
-            order=order,
-            sorder=so,
-            trend=tr,
-            mean=f.predicted_mean,
-            se=f.se_mean,
-        )
+        out[v] = dict(model=m, order=order, sorder=so, trend=tr, mean=f.predicted_mean, se=f.se_mean)
     return z, mu, sd, out
 
 
@@ -135,15 +160,7 @@ def _model_eksogen(z: pd.DataFrame, uni: dict, h: int):
         _, m, x = terbaik
         masa_depan = np.r_[z[x].iloc[-1], uni[x]["mean"].values[: max(h - 1, 0)]][:h].reshape(-1, 1)
         f = m.get_forecast(h, exog=masa_depan)
-        out[v] = dict(
-            model=m,
-            order=u["order"],
-            sorder=u["sorder"],
-            trend=u["trend"],
-            x=x,
-            mean=f.predicted_mean,
-            se=f.se_mean,
-        )
+        out[v] = dict(model=m, order=u["order"], sorder=u["sorder"], trend=u["trend"], x=x, mean=f.predicted_mean, se=f.se_mean)
     return out
 
 
@@ -208,10 +225,7 @@ def _semua_metode(train: pd.DataFrame, h: int, cfg: dict):
         z, mu, sd, uni = _model_univariat(train, h, musiman, cfg)
         for label, obj in [(nama, uni), (namax, _model_eksogen(z, uni, h))]:
             detail[label] = obj
-            hasil[label] = {
-                v: (obj[v]["mean"] * sd[v] + mu[v], obj[v]["se"] * sd[v])
-                for v in train.columns
-            }
+            hasil[label] = {v: (obj[v]["mean"] * sd[v] + mu[v], obj[v]["se"] * sd[v]) for v in train.columns}
     detail["LOGISTIK"] = {v: _logistik(train[v], h) for v in train.columns}
     hasil["LOGISTIK"] = {v: (d["mean"], d["se"]) for v, d in detail["LOGISTIK"].items()}
     idx = pd.date_range(train.index[-1], periods=h + 1, freq="MS")[1:]
@@ -229,24 +243,7 @@ def _semua_metode(train: pd.DataFrame, h: int, cfg: dict):
     return hasil, detail
 
 
-@st.cache_data(show_spinner="Menjalankan evaluasi & proyeksi 6 model makro...")
-def jalankan_makro_cached(
-    df_json: str,
-    horizon: int,
-    uji: int,
-    z_val: float,
-    arah_items: tuple,
-    max_p: int,
-    max_q: int,
-    max_sp: int,
-    max_sq: int,
-    max_diff: int,
-):
-    data = pd.read_json(io.StringIO(df_json))
-    data.index = pd.DatetimeIndex(data.index, freq="MS")
-    arah = dict(arah_items)
-    cfg = dict(max_p=max_p, max_q=max_q, max_sp=max_sp, max_sq=max_sq, max_diff=max_diff)
-
+def jalankan_makro(data: pd.DataFrame, horizon: int, uji: int, z_val: float, arah: dict, cfg: dict):
     uji_eff = min(uji, max(1, len(data) // 4))
     h_uji, detail_uji = _semua_metode(data.iloc[:-uji_eff], uji_eff, cfg)
     aktual = data.iloc[-uji_eff:]
@@ -262,9 +259,7 @@ def jalankan_makro_cached(
             mape = float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100.0) if mask.any() else np.nan
             baris_eval.append((v, met, rmse, mae, mape))
 
-    evaluasi = pd.DataFrame(
-        baris_eval, columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"]
-    ).sort_values(["variabel", "RMSE"])
+    evaluasi = pd.DataFrame(baris_eval, columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"]).sort_values(["variabel", "RMSE"])
 
     hasil, detail = _semua_metode(data, horizon, cfg)
     skenario_rows, param_rows = [], []
@@ -278,9 +273,7 @@ def jalankan_makro_cached(
         for v, d in isi.items():
             if met == "LOGISTIK":
                 info = f"lag={d['lag']}, C={d['C']}"
-                prm = [("intercept", d["intercept"], np.nan)] + [
-                    (f"d_lag{i+1}", k, np.nan) for i, k in enumerate(d["koef"])
-                ]
+                prm = [("intercept", d["intercept"], np.nan)] + [(f"d_lag{i+1}", k, np.nan) for i, k in enumerate(d["koef"])]
             elif met == "NAIVE" or d.get("model") is None:
                 info = "y(t+h) = y(t)"
                 prm = []
@@ -293,16 +286,10 @@ def jalankan_makro_cached(
             for n, k, p in prm:
                 param_rows.append((v, met, info, n, float(k), float(p) if pd.notna(p) else np.nan))
 
-    skenario = pd.DataFrame(
-        skenario_rows, columns=["variabel", "metode", "bulan", "optimis", "moderat", "pesimis"]
-    )
-    parameter = pd.DataFrame(
-        param_rows, columns=["variabel", "metode", "spesifikasi", "parameter", "nilai", "p_value"]
-    )
+    skenario = pd.DataFrame(skenario_rows, columns=["variabel", "metode", "bulan", "optimis", "moderat", "pesimis"])
+    parameter = pd.DataFrame(param_rows, columns=["variabel", "metode", "spesifikasi", "parameter", "nilai", "p_value"])
     terpilih = {
-        v: evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")]
-        .sort_values("RMSE")["metode"]
-        .iloc[0]
+        v: evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")].sort_values("RMSE")["metode"].iloc[0]
         for v in data.columns
     }
     return evaluasi, skenario, parameter, terpilih
@@ -318,31 +305,27 @@ def build_excel_bytes(evaluasi: pd.DataFrame, parameter: pd.DataFrame, skenario:
     return buf.getvalue()
 
 
-def render_tab_proyeksi_makro(data: pd.DataFrame):
-    st.subheader("Proyeksi Makroekonomi (6 Model)")
+def main():
+    st.title("Dashboard Bank Jatim — Proyeksi Makroekonomi")
+
+    uploaded = st.file_uploader("Upload makro_bulanan.xlsx (sheet Data_Bulanan)", type=["xlsx"])
+    data, sumber = muat_data_makro(uploaded)
+    st.caption(f"Sumber data aktif: {sumber} | Periode: {data.index.min().strftime('%Y-%m')} s.d. {data.index.max().strftime('%Y-%m')} | Kolom: {len(data.columns)}")
 
     c1, c2, c3, c4 = st.columns(4)
-    horizon = c1.number_input("Horizon proyeksi (bulan)", min_value=1, max_value=36, value=12)
-    uji = c2.number_input("Periode backtest (bulan)", min_value=3, max_value=24, value=12)
+    horizon = c1.number_input("Horizon (bulan)", min_value=1, max_value=36, value=12)
+    uji = c2.number_input("Backtest (bulan)", min_value=3, max_value=24, value=12)
     z_val = c3.number_input("Z skenario (P10/P90)", min_value=0.5, max_value=3.0, value=1.2816, step=0.05)
-    max_p = c4.selectbox("Max p/q SARIMAX", [1, 2], index=1)
+    max_p = c4.selectbox("Max p/q SARIMAX", [1, 2], index=0)
 
-    arah_cfg = {v: ARAH_DEFAULT.get(v, -1) for v in data.columns}
-    evaluasi, skenario, parameter, terpilih = jalankan_makro_cached(
-        df_json=data.to_json(date_format="iso"),
-        horizon=int(horizon),
-        uji=int(uji),
-        z_val=float(z_val),
-        arah_items=tuple(sorted(arah_cfg.items())),
-        max_p=int(max_p),
-        max_q=int(max_p),
-        max_sp=1,
-        max_sq=1,
-        max_diff=3,
-    )
+    if st.button("Jalankan Proyeksi 6 Model", type="primary"):
+        arah_cfg = {v: ARAH_DEFAULT.get(v, -1) for v in data.columns}
+        cfg = dict(max_p=int(max_p), max_q=int(max_p), max_sp=1, max_sq=1, max_diff=3)
+        with st.spinner("Menghitung evaluasi & proyeksi 6 model..."):
+            st.session_state["makro_hasil"] = jalankan_makro(data, int(horizon), int(uji), float(z_val), arah_cfg, cfg)
 
     st.markdown("#### Korelasi Level vs Perubahan Bulanan")
-    fig_corr, axes = plt.subplots(1, 2, figsize=(15, 5.5))
+    fig_corr, axes = plt.subplots(1, 2, figsize=(15, 5.2))
     for ax, mat, title in zip(
         axes,
         [data.corr(), data.diff().dropna().corr()],
@@ -356,17 +339,19 @@ def render_tab_proyeksi_makro(data: pd.DataFrame):
     st.pyplot(fig_corr)
     plt.close(fig_corr)
 
+    if "makro_hasil" not in st.session_state:
+        st.info("Klik **Jalankan Proyeksi 6 Model** untuk menghitung evaluasi RMSE/MAE/MAPE_% dan skenario.")
+        return
+
+    evaluasi, skenario, parameter, terpilih = st.session_state["makro_hasil"]
+
     st.markdown("#### Evaluasi Backtest (RMSE, MAE, MAPE_%)")
     st.dataframe(evaluasi.round(3), use_container_width=True)
 
     st.markdown("#### Grafik Skenario Historis + Proyeksi")
     var_pilih = st.selectbox("Pilih variabel", list(data.columns))
     met_default = terpilih[var_pilih]
-    met_pilih = st.selectbox(
-        "Metode proyeksi",
-        METODE_MAKRO,
-        index=METODE_MAKRO.index(met_default),
-    )
+    met_pilih = st.selectbox("Metode proyeksi", METODE_MAKRO, index=METODE_MAKRO.index(met_default))
 
     s_var = skenario[(skenario["variabel"] == var_pilih) & (skenario["metode"] == met_pilih)].sort_values("bulan")
     fig_sc, ax_sc = plt.subplots(figsize=(11, 4.2))
@@ -390,3 +375,10 @@ def render_tab_proyeksi_makro(data: pd.DataFrame):
         file_name="proyeksi_makro.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+try:
+    main()
+except Exception as err:
+    st.error("Terjadi error saat menjalankan aplikasi:")
+    st.exception(err)
