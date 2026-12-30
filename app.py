@@ -1,22 +1,23 @@
 import io
 import itertools
 import warnings
-
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+import statsmodels.api as sm
 import streamlit as st
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import log_loss, mean_absolute_error, mean_squared_error
+from sklearn.metrics import log_loss
 from sklearn.model_selection import TimeSeriesSplit
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import adfuller
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="Dashboard Bank Jatim - Proyeksi Makro", layout="wide")
+BUCKET = ["1", "2", "3", "D"]
+ASAL = ["1", "2", "3"]
+LABEL = [f"{a}->{b}" for a in ASAL for b in BUCKET]
 
-METODE_MAKRO = ["ARIMA", "SARIMA", "ARIMAX", "SARIMAX", "LOGISTIK", "NAIVE"]
 ARAH_DEFAULT = {
     "GDP": 1,
     "GOLD": -1,
@@ -29,145 +30,253 @@ ARAH_DEFAULT = {
 }
 
 
-def _normalisasi_df(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    out.index = pd.to_datetime(out.index)
-    out = out.sort_index()
-    out = out.apply(pd.to_numeric, errors="coerce").dropna(how="all")
+# =====================================================================
+# 1. MARKOV & SVD
+# =====================================================================
+def bangun_matriks_markov(df: pd.DataFrame):
+    df = df.copy()
+    df["bucket"] = df["bucket"].astype(str).str.strip().str.upper()
+    assert df["bucket"].isin(BUCKET).all(), "Ada nilai bucket di luar 1, 2, 3, D"
+    assert not df.duplicated(["no_pinjaman", "bulan_ke"]).any(), "Ada data ganda pada (no_pinjaman, bulan_ke)"
+
+    nxt = df[["no_pinjaman", "bulan_ke", "bucket"]].copy()
+    nxt["bulan_ke"] = nxt["bulan_ke"] - 1
+    pair = df.merge(nxt, on=["no_pinjaman", "bulan_ke"], suffixes=("_asal", "_tujuan"))
+
+    bulan = sorted(df["bulan_ke"].unique())[:-1]
+    matriks = {}
+    for t in bulan:
+        p = pair[pair["bulan_ke"] == t]
+        matriks[t] = (
+            pd.crosstab(p["bucket_asal"], p["bucket_tujuan"])
+            .reindex(index=BUCKET, columns=BUCKET, fill_value=0)
+        )
+    return bulan, matriks
+
+
+def fit_svd(bulan, matriks):
+    jumlah = np.array([matriks[t].loc[ASAL, BUCKET].values for t in bulan], dtype=float)
+    total_baris = jumlah.sum(axis=2, keepdims=True)
+    assert (total_baris > 0).all(), "Ada bulan dengan bucket asal kosong"
+
+    X = pd.DataFrame((jumlah / total_baris).reshape(len(bulan), -1), index=bulan, columns=LABEL)
+    rata = X.mean()
+    U, S, Vt = np.linalg.svd(X - rata, full_matrices=False)
+    v1 = Vt[0]
+    skor = U[:, 0] * S[0]
+
+    if v1[LABEL.index("3->D")] < 0:
+        v1, skor = -v1, -skor
+
+    skor_series = pd.Series(skor, index=bulan, name="skor")
+    var_ratio = float(S[0] ** 2 / (S ** 2).sum()) if (S ** 2).sum() > 0 else 0.0
+
+    naik, turun = v1 > 1e-12, v1 < -1e-12
+    batas_bawah = float(np.max(-rata.values[naik] / v1[naik])) if naik.any() else -np.inf
+    batas_atas = float(np.min(-rata.values[turun] / v1[turun])) if turun.any() else np.inf
+    return X, rata, v1, skor_series, var_ratio, batas_bawah, batas_atas
+
+
+def rekonstruksi(s: float, rata: pd.Series, v1: np.ndarray) -> pd.DataFrame:
+    P = (rata.values + s * v1).reshape(3, 4)
+    P = np.clip(P, 0, None)
+    row_sums = P.sum(axis=1, keepdims=True)
+    P = np.divide(P, row_sums, out=np.zeros_like(P), where=row_sums > 0)
+    out = pd.DataFrame(P, index=ASAL, columns=BUCKET)
+    out.loc["D"] = [0.0, 0.0, 0.0, 1.0]
     return out
 
 
-def _data_contoh() -> pd.DataFrame:
-    idx = pd.date_range("2019-01-01", periods=84, freq="MS")
-    rng = np.random.default_rng(42)
-    cols = list(ARAH_DEFAULT.keys())
-    data = {}
-    for i, c in enumerate(cols):
-        base = 100.0 + i * 10.0 + np.cumsum(rng.normal(0.2, 1.0, len(idx)))
-        data[c] = base
-    return pd.DataFrame(data, index=idx)
+# =====================================================================
+# 2. CHOW-LIN DISAGREGASI MAKRO
+# =====================================================================
+def deteksi_frekuensi_makro(makro: pd.DataFrame) -> pd.DataFrame:
+    info = []
+    for kolom in makro.columns:
+        s = makro[kolom]
+        panjang = s.groupby((s != s.shift()).cumsum()).size()
+        median, porsi1 = float(panjang.median()), float((panjang == 1).mean())
+        rendah = median >= 2 and porsi1 < 0.2
+        frek = "bulanan" if not rendah else ("kuartalan" if median <= 3 else "semesteran")
+        info.append((kolom, median, porsi1, frek))
+    return pd.DataFrame(
+        info, columns=["variabel", "median_blok", "porsi_blok_1_bulan", "frekuensi"]
+    ).set_index("variabel")
 
 
-def muat_data_makro(uploaded_file) -> tuple[pd.DataFrame, str]:
-    if uploaded_file is not None:
-        raw = pd.read_excel(uploaded_file, sheet_name="Data_Bulanan", index_col=0)
-        return _normalisasi_df(raw), f"Upload: {uploaded_file.name}"
-    try:
-        raw = pd.read_excel("makro_bulanan.xlsx", sheet_name="Data_Bulanan", index_col=0)
-        return _normalisasi_df(raw), "Lokal: makro_bulanan.xlsx"
-    except Exception:
-        return _data_contoh(), "Fallback contoh (upload makro_bulanan.xlsx untuk data asli)"
+def _chow_lin(y, C, X, grid=np.linspace(0, 0.99, 100)):
+    n = len(X)
+    lag = np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
+    Xl, m = C @ X, len(y)
+    terbaik = None
+    for rho in grid:
+        V = rho ** lag / (1 - rho ** 2)
+        Vl = C @ V @ C.T
+        try:
+            iV = np.linalg.inv(Vl)
+            beta = np.linalg.solve(Xl.T @ iV @ Xl, Xl.T @ iV @ y)
+            u = y - Xl @ beta
+            quad = float(u @ iV @ u)
+            if quad <= 0:
+                continue
+            sign, logdet = np.linalg.slogdet(Vl)
+            if sign <= 0:
+                continue
+            loglik = -0.5 * (m * np.log(quad / m) + logdet)
+        except np.linalg.LinAlgError:
+            continue
+        if terbaik is None or loglik > terbaik["loglik"]:
+            hasil = X @ beta + V @ C.T @ iV @ u
+            terbaik = dict(loglik=loglik, rho=rho, beta=beta, hasil=hasil)
+    if terbaik is None:
+        beta = np.linalg.lstsq(Xl, y, rcond=None)[0]
+        terbaik = dict(loglik=-np.inf, rho=0.0, beta=beta, hasil=X @ beta)
+    return terbaik
 
 
+def _kendala_chow_lin(frek, idx):
+    bulan_obs = [3, 6, 9, 12] if frek == "kuartalan" else [2, 8]
+    posisi = [i for i, d in enumerate(idx) if d.month in bulan_obs and (frek != "kuartalan" or i >= 2)]
+    C = np.zeros((len(posisi), len(idx)))
+    for r, i in enumerate(posisi):
+        if frek == "kuartalan":
+            C[r, i - 2 : i + 1] = 1 / 3
+        else:
+            C[r, i] = 1
+    return C, posisi
+
+
+def jalankan_chow_lin(makro: pd.DataFrame, tanpa_indikator=None):
+    if tanpa_indikator is None:
+        tanpa_indikator = ["UNEMPLOYMENT"]
+    info = deteksi_frekuensi_makro(makro)
+    kandidat = list(info.index[info.frekuensi == "bulanan"])
+    makro_bulanan, ringkasan = makro.copy(), []
+
+    for kolom in info.index[info.frekuensi != "bulanan"]:
+        C, posisi = _kendala_chow_lin(info.loc[kolom, "frekuensi"], makro.index)
+        if len(posisi) == 0:
+            continue
+        y = makro[kolom].values[posisi].astype(float)
+        if kolom in tanpa_indikator or len(kandidat) == 0:
+            ind = "(tanpa indikator)"
+            h = _chow_lin(y, C, np.ones((len(makro), 1)), grid=[0.99])
+        else:
+            model = {}
+            for nama in kandidat:
+                x = makro[nama].values.astype(float)
+                sd = x.std() if x.std() > 0 else 1.0
+                Xm = np.column_stack([np.ones(len(x)), (x - x.mean()) / sd])
+                model[nama] = _chow_lin(y, C, Xm)
+            ind = max(model, key=lambda k: model[k]["loglik"])
+            h = model[ind]
+        makro_bulanan[kolom] = h["hasil"]
+        ringkasan.append((
+            kolom,
+            info.loc[kolom, "frekuensi"],
+            len(y),
+            ind,
+            h["rho"],
+            h["beta"][0],
+            h["beta"][1] if len(h["beta"]) > 1 else np.nan,
+            float(np.abs(C @ h["hasil"] - y).max()),
+        ))
+
+    ringkasan_df = pd.DataFrame(
+        ringkasan,
+        columns=[
+            "variabel", "frekuensi", "jumlah_obs", "indikator", "rho",
+            "konstanta", "koef_indikator_terstandar", "error_kendala",
+        ],
+    )
+    return makro_bulanan, info, ringkasan_df
+
+
+# =====================================================================
+# 3. PROYEKSI MAKRO (ARIMA / ARIMAX / SARIMA / SARIMAX / LOGISTIK / NAIVE)
+# =====================================================================
 def _cari_d(y: pd.Series, max_diff: int = 3):
-    s = y.dropna().astype(float)
-    D = 0
-    if len(s) > 24:
-        ac12 = s.diff().dropna().autocorr(12)
-        D = int(pd.notna(ac12) and ac12 > 0.3)
-    work = s.diff(12).dropna() if D else s
+    D = int(len(y) > 24 and y.diff().dropna().autocorr(12) > 0.3)
+    s = y.diff(12).dropna() if D else y
     d = 0
-    while len(work) > 12 and adfuller(work, autolag="AIC")[1] >= 0.05 and (d + D) < max_diff:
-        work = work.diff().dropna()
-        d += 1
+    while len(s) > 15 and adfuller(s, autolag="AIC")[1] >= 0.05 and d + D < max_diff:
+        s, d = s.diff().dropna(), d + 1
     return d, D
 
 
 def _fit_sarimax(y, order, sorder=(0, 0, 0, 0), trend="n", X=None):
     return SARIMAX(
-        y,
-        exog=X,
-        order=order,
-        seasonal_order=sorder,
-        trend=trend,
-        enforce_stationarity=False,
-        enforce_invertibility=False,
+        y, exog=X, order=order, seasonal_order=sorder, trend=trend
     ).fit(disp=False, maxiter=200)
 
 
-def _tuning(y: pd.Series, musiman: bool, max_p=2, max_q=2, max_sp=1, max_sq=1, max_diff=3):
+def _tuning(y, musiman, max_p=2, max_q=2, max_sp=1, max_sq=1, max_diff=3):
     d, D = _cari_d(y, max_diff=max_diff)
     if not musiman:
-        work, d, D = y.dropna().astype(float), 0, 0
-        while len(work) > 12 and adfuller(work, autolag="AIC")[1] >= 0.05 and d < max_diff:
-            work = work.diff().dropna()
-            d += 1
-    sp_range = range(max_sp + 1) if musiman else [0]
-    sq_range = range(max_sq + 1) if musiman else [0]
-    trends = ["n", "c"] if (d + D) <= 1 else ["n"]
+        s, d, D = y, 0, 0
+        while len(s) > 15 and adfuller(s, autolag="AIC")[1] >= 0.05 and d < max_diff:
+            s, d = s.diff().dropna(), d + 1
+    sp = range(max_sp + 1) if musiman else [0]
+    sq = range(max_sq + 1) if musiman else [0]
+    trends = ["n", "c"] if d + D <= 1 else ["n"]
     terbaik = None
-    for p, q, P, Q, tr in itertools.product(range(max_p + 1), range(max_q + 1), sp_range, sq_range, trends):
+    for p, q, P, Q, tr in itertools.product(range(max_p + 1), range(max_q + 1), sp, sq, trends):
         so = (P, D, Q, 12) if musiman else (0, 0, 0, 0)
         try:
             m = _fit_sarimax(y, (p, d, q), so, tr)
-            score = m.aicc if np.isfinite(m.aicc) else m.aic
         except Exception:
             continue
-        if np.isfinite(score) and (terbaik is None or score < terbaik[4]):
-            terbaik = (m, (p, d, q), so, tr, score)
-    return terbaik[:4] if terbaik is not None else None
+        if np.isfinite(m.aicc) and (terbaik is None or m.aicc < terbaik[0].aicc):
+            terbaik = (m, (p, d, q), so, tr)
+    return terbaik
 
 
-def _model_univariat(train: pd.DataFrame, h: int, musiman: bool, cfg: dict):
+def _model_univariat(train, h, musiman, **cfg):
     mu = train.mean()
     sd = train.std().replace(0, 1.0)
     z = (train - mu) / sd
     out = {}
-    for v in train.columns:
-        tuned = _tuning(
-            z[v],
-            musiman=musiman,
-            max_p=cfg["max_p"],
-            max_q=cfg["max_q"],
-            max_sp=cfg["max_sp"],
-            max_sq=cfg["max_sq"],
-            max_diff=cfg["max_diff"],
-        )
+    for v in train:
+        tuned = _tuning(z[v], musiman, **cfg)
         if tuned is None:
-            idx = pd.date_range(train.index[-1], periods=h + 1, freq="MS")[1:]
-            out[v] = dict(
-                model=None,
-                order=(0, 0, 0),
-                sorder=(0, 0, 0, 0),
-                trend="n",
-                mean=pd.Series(np.repeat(z[v].iloc[-1], h), index=idx),
-                se=pd.Series(np.repeat(1.0, h), index=idx),
-            )
-            continue
-        m, order, so, tr = tuned
+            m = _fit_sarimax(z[v], (1, 0, 0), (0, 0, 0, 0), "c")
+            order, so, tr = (1, 0, 0), (0, 0, 0, 0), "c"
+        else:
+            m, order, so, tr = tuned
         f = m.get_forecast(h)
         out[v] = dict(model=m, order=order, sorder=so, trend=tr, mean=f.predicted_mean, se=f.se_mean)
     return z, mu, sd, out
 
 
-def _model_eksogen(z: pd.DataFrame, uni: dict, h: int):
+def _model_eksogen(z, uni, h):
     out = {}
-    for v in z.columns:
-        u = uni[v]
-        terbaik = None
+    for v in z:
+        u, terbaik = uni[v], None
         for x in z.columns.drop(v):
             Xl = z[[x]].shift(1).iloc[1:]
             try:
                 m = _fit_sarimax(z[v].iloc[1:], u["order"], u["sorder"], u["trend"], Xl)
-                score = m.aicc if np.isfinite(m.aicc) else m.aic
             except Exception:
                 continue
-            if np.isfinite(score) and (terbaik is None or score < terbaik[0]):
-                terbaik = (score, m, x)
+            if np.isfinite(m.aicc) and (terbaik is None or m.aicc < terbaik[0].aicc):
+                terbaik = (m, x)
         if terbaik is None:
-            out[v] = dict(u, x="-")
+            out[v] = uni[v]
             continue
-        _, m, x = terbaik
-        masa_depan = np.r_[z[x].iloc[-1], uni[x]["mean"].values[: max(h - 1, 0)]][:h].reshape(-1, 1)
+        m, x = terbaik
+        masa_depan = np.r_[z[x].iloc[-1], uni[x]["mean"].values[: h - 1]].reshape(-1, 1)
         f = m.get_forecast(h, exog=masa_depan)
-        out[v] = dict(model=m, order=u["order"], sorder=u["sorder"], trend=u["trend"], x=x, mean=f.predicted_mean, se=f.se_mean)
+        out[v] = dict(
+            model=m, order=u["order"], sorder=u["sorder"], trend=u["trend"],
+            x=x, mean=f.predicted_mean, se=f.se_mean
+        )
     return out
 
 
-def _logistik(y: pd.Series, h: int):
+def _logistik(y, h):
     dy = y.diff().dropna()
     naik = (dy > 0).astype(int)
-    skala = float(dy.std()) if float(dy.std()) > 0 else 1.0
+    skala = dy.std() if dy.std() > 0 else 1.0
     terbaik = None
     for L, C in itertools.product([1, 2, 3, 6, 12], [0.01, 0.1, 1, 10]):
         if len(dy) <= 12 + L:
@@ -175,210 +284,369 @@ def _logistik(y: pd.Series, h: int):
         X = pd.concat([dy.shift(i) / skala for i in range(1, L + 1)], axis=1).iloc[12:].values
         t = naik.iloc[12:].values
         skor = []
-        for a, b in TimeSeriesSplit(n_splits=min(4, max(2, len(X) // 10))).split(X):
-            if len(set(t[a])) < 2 or len(set(t[b])) < 1:
+        n_splits = min(4, max(2, len(X) // 10))
+        for a, b in TimeSeriesSplit(n_splits=n_splits).split(X):
+            if len(set(t[a])) < 2:
                 continue
             m = LogisticRegression(C=C, max_iter=1000).fit(X[a], t[a])
-            proba = m.predict_proba(X[b])
-            p1 = proba[:, 1] if proba.shape[1] > 1 else np.zeros(len(b))
-            skor.append(log_loss(t[b], p1, labels=[0, 1]))
-        if skor:
-            mean_ll = float(np.mean(skor))
-            if terbaik is None or mean_ll < terbaik[0]:
-                m_full = LogisticRegression(C=C, max_iter=1000).fit(X, t)
-                terbaik = (mean_ll, L, C, m_full)
+            skor.append(log_loss(t[b], m.predict_proba(X[b])[:, 1], labels=[0, 1]))
+        if skor and (terbaik is None or np.mean(skor) < terbaik[0]):
+            terbaik = (np.mean(skor), L, C, LogisticRegression(C=C, max_iter=1000).fit(X, t))
     idx = pd.date_range(y.index[-1], periods=h + 1, freq="MS")[1:]
     if terbaik is None:
-        return dict(
-            mean=pd.Series(np.repeat(y.iloc[-1], h), index=idx),
-            se=pd.Series(skala * np.sqrt(np.arange(1, h + 1)), index=idx),
-            lag=1,
-            C=1.0,
-            intercept=0.0,
-            koef=np.array([0.0]),
-        )
+        s = pd.Series(y.iloc[-1], idx)
+        return dict(mean=s, se=pd.Series(skala * np.sqrt(np.arange(1, h + 1)), idx),
+                    lag=1, C=1.0, intercept=0.0, koef=np.array([0.0]))
     _, L, C, m = terbaik
-    up = float(dy[dy > 0].mean()) if (dy > 0).any() else 0.0
-    down = float(dy[dy <= 0].mean()) if (dy <= 0).any() else 0.0
-    hist, level, hasil = list(dy.values), float(y.iloc[-1]), []
+    up = dy[dy > 0].mean() if (dy > 0).any() else 0.0
+    down = dy[dy <= 0].mean() if (dy <= 0).any() else 0.0
+    hist, level, hasil = list(dy.values), y.iloc[-1], []
     for _ in range(h):
-        feat = np.array([hist[-i] / skala for i in range(1, L + 1)]).reshape(1, -1)
-        proba = m.predict_proba(feat)[0]
-        p = float(proba[1]) if len(proba) > 1 else float(m.classes_[0] == 1)
-        step = p * up + (1.0 - p) * down
+        p = m.predict_proba(np.array([hist[-i] / skala for i in range(1, L + 1)]).reshape(1, -1))[0, 1]
+        step = p * up + (1 - p) * down
         hist.append(step)
         level += step
         hasil.append(level)
-    return dict(
-        mean=pd.Series(hasil, index=idx),
-        se=pd.Series(skala * np.sqrt(np.arange(1, h + 1)), index=idx),
-        lag=L,
-        C=C,
-        intercept=float(m.intercept_[0]),
-        koef=m.coef_[0],
-    )
+    return dict(mean=pd.Series(hasil, idx), se=pd.Series(skala * np.sqrt(np.arange(1, h + 1)), idx),
+                lag=L, C=C, intercept=m.intercept_[0], koef=m.coef_[0])
 
 
-def _semua_metode(train: pd.DataFrame, h: int, cfg: dict):
-    hasil, detail = {}, {}
-    for nama, namax, musiman in [("ARIMA", "ARIMAX", False), ("SARIMA", "SARIMAX", True)]:
-        z, mu, sd, uni = _model_univariat(train, h, musiman, cfg)
-        for label, obj in [(nama, uni), (namax, _model_eksogen(z, uni, h))]:
-            detail[label] = obj
-            hasil[label] = {v: (obj[v]["mean"] * sd[v] + mu[v], obj[v]["se"] * sd[v]) for v in train.columns}
-    detail["LOGISTIK"] = {v: _logistik(train[v], h) for v in train.columns}
-    hasil["LOGISTIK"] = {v: (d["mean"], d["se"]) for v, d in detail["LOGISTIK"].items()}
-    idx = pd.date_range(train.index[-1], periods=h + 1, freq="MS")[1:]
-    hasil["NAIVE"] = {
-        v: (
-            pd.Series(np.repeat(train[v].iloc[-1], h), index=idx),
-            pd.Series(
-                (float(train[v].diff().std()) if pd.notna(train[v].diff().std()) else 1.0)
-                * np.sqrt(np.arange(1, h + 1)),
-                index=idx,
-            ),
-        )
-        for v in train.columns
-    }
-    return hasil, detail
+@st.cache_data(show_spinner=False)
+def jalankan_proyeksi_makro(
+    data: pd.DataFrame, horizon: int, uji: int, z_val: float,
+    max_p: int, max_q: int, max_sp: int, max_sq: int, arah_tuple: tuple
+):
+    arah = dict(arah_tuple)
+    cfg = dict(max_p=max_p, max_q=max_q, max_sp=max_sp, max_sq=max_sq, max_diff=3)
 
+    def semua_metode(train, h):
+        hasil, detail = {}, {}
+        for nama, namax, musiman in [("ARIMA", "ARIMAX", False), ("SARIMA", "SARIMAX", True)]:
+            z, mu, sd, uni = _model_univariat(train, h, musiman, **cfg)
+            for label, obj in [(nama, uni), (namax, _model_eksogen(z, uni, h))]:
+                detail[label] = obj
+                hasil[label] = {v: (obj[v]["mean"] * sd[v] + mu[v], obj[v]["se"] * sd[v]) for v in train}
+        detail["LOGISTIK"] = {v: _logistik(train[v], h) for v in train}
+        hasil["LOGISTIK"] = {v: (d["mean"], d["se"]) for v, d in detail["LOGISTIK"].items()}
+        idx = pd.date_range(train.index[-1], periods=h + 1, freq="MS")[1:]
+        hasil["NAIVE"] = {
+            v: (
+                pd.Series(train[v].iloc[-1], idx),
+                pd.Series(train[v].diff().std() * np.sqrt(np.arange(1, h + 1)), idx),
+            )
+            for v in train
+        }
+        return hasil, detail
 
-def jalankan_makro(data: pd.DataFrame, horizon: int, uji: int, z_val: float, arah: dict, cfg: dict):
-    uji_eff = min(uji, max(1, len(data) // 4))
-    h_uji, detail_uji = _semua_metode(data.iloc[:-uji_eff], uji_eff, cfg)
-    aktual = data.iloc[-uji_eff:]
+    uji_efektif = min(uji, max(1, len(data) // 4))
+    h_uji, detail_uji = semua_metode(data.iloc[:-uji_efektif], uji_efektif)
+    aktual = data.iloc[-uji_efektif:]
 
-    baris_eval = []
+    baris = []
     for met, isi in h_uji.items():
         for v, (f, _) in isi.items():
-            y_true = aktual[v].values.astype(float)
-            y_pred = f.values.astype(float)
-            rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
-            mae = float(mean_absolute_error(y_true, y_pred))
-            mask = y_true != 0
-            mape = float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100.0) if mask.any() else np.nan
-            baris_eval.append((v, met, rmse, mae, mape))
+            e = aktual[v].values - f.values
+            denom = np.where(aktual[v].values == 0, np.nan, aktual[v].values)
+            mape = float(np.mean(np.abs(e / denom)) * 100)
+            baris.append((v, met, float(np.sqrt(np.mean(e ** 2))), float(np.mean(np.abs(e))), mape))
+    evaluasi = pd.DataFrame(baris, columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"]).sort_values(
+        ["variabel", "RMSE"]
+    )
 
-    evaluasi = pd.DataFrame(baris_eval, columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"]).sort_values(["variabel", "RMSE"])
-
-    hasil, detail = _semua_metode(data, horizon, cfg)
+    hasil, detail = semua_metode(data, horizon)
     skenario_rows, param_rows = [], []
     for met, isi in hasil.items():
         for v, (f, se) in isi.items():
-            sgn = arah.get(v, -1)
+            a = arah.get(v, -1)
             for t, m, s in zip(f.index, f.values, se.values):
-                skenario_rows.append((v, met, pd.Timestamp(t), m + sgn * z_val * s, m, m - sgn * z_val * s))
+                skenario_rows.append((v, met, t, m + a * z_val * s, m, m - a * z_val * s))
 
     for met, isi in detail.items():
         for v, d in isi.items():
             if met == "LOGISTIK":
                 info = f"lag={d['lag']}, C={d['C']}"
-                prm = [("intercept", d["intercept"], np.nan)] + [(f"d_lag{i+1}", k, np.nan) for i, k in enumerate(d["koef"])]
-            elif met == "NAIVE" or d.get("model") is None:
-                info = "y(t+h) = y(t)"
-                prm = []
+                prm = [("intercept", d["intercept"], np.nan)] + [
+                    (f"d_lag{i + 1}", k, np.nan) for i, k in enumerate(d["koef"])
+                ]
+            elif met == "NAIVE":
+                continue
             else:
                 info = f"order={d['order']}, seasonal={d['sorder']}, trend={d['trend']}"
-                if d.get("x") and d["x"] != "-":
+                if "x" in d:
                     info += f", X={d['x']} (lag 1)"
                 m = d["model"]
-                prm = list(zip(m.params.index, m.params.values, m.pvalues.values))
-            for n, k, p in prm:
-                param_rows.append((v, met, info, n, float(k), float(p) if pd.notna(p) else np.nan))
+                prm = zip(m.params.index, m.params.values, m.pvalues.values)
+            param_rows += [(v, met, info, n, k, p) for n, k, p in prm]
 
     skenario = pd.DataFrame(skenario_rows, columns=["variabel", "metode", "bulan", "optimis", "moderat", "pesimis"])
     parameter = pd.DataFrame(param_rows, columns=["variabel", "metode", "spesifikasi", "parameter", "nilai", "p_value"])
-    terpilih = {
-        v: evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")].sort_values("RMSE")["metode"].iloc[0]
-        for v in data.columns
-    }
-    return evaluasi, skenario, parameter, terpilih
+    return evaluasi, skenario, parameter
 
 
-def build_excel_bytes(evaluasi: pd.DataFrame, parameter: pd.DataFrame, skenario: pd.DataFrame) -> bytes:
+def buat_excel_proyeksi(evaluasi, skenario, parameter, pilihan, df_proyeksi_matriks=None) -> bytes:
     buf = io.BytesIO()
+    rumus = pd.DataFrame([
+        ("ARIMA", "phi(B)(1-B)^d y_t = c + theta(B) e_t", "Sederhana, cocok data pendek", "Tidak menangkap musiman/eksogen"),
+        ("SARIMA", "phi(B)Phi(B^12)(1-B)^d(1-B^12)^D y_t = ...", "Menangkap pola tahunan", "D=1 menghabiskan 12 observasi"),
+        ("ARIMAX", "y_t = beta x_(t-1) + u_t", "Memakai variabel eksogen", "Error proyeksi X terbawa"),
+        ("SARIMAX", "y_t = beta x_(t-1) + u_t (musiman)", "Paling lengkap", "Mudah overfit pada sampel kecil"),
+        ("LOGISTIK", "logit P(naik) = a + sum b_i dy_(t-i)", "Interpretasi peluang naik", "Bukan model level langsung"),
+        ("NAIVE", "y_(t+h) = y_t", "Patokan minimal", "Tidak menangkap tren"),
+    ], columns=["metode", "model", "kelebihan", "kekurangan"])
+
+    parameter_ringkas = (
+        parameter.assign(teks=[
+            f"{n}={v:.4f}" + ("" if pd.isna(p) else f" (p={p:.3f})")
+            for n, v, p in zip(parameter["parameter"], parameter["nilai"], parameter["p_value"])
+        ])
+        .groupby(["variabel", "metode", "spesifikasi"], sort=False)["teks"]
+        .agg("; ".join)
+        .reset_index()
+        .rename(columns={"teks": "estimasi_parameter"})
+    )
+
     with pd.ExcelWriter(buf, engine="openpyxl", datetime_format="yyyy-mm") as w:
+        rumus.to_excel(w, sheet_name="Metode", index=False)
         evaluasi.to_excel(w, sheet_name="Evaluasi", index=False)
-        parameter.to_excel(w, sheet_name="Parameter", index=False)
+        parameter_ringkas.to_excel(w, sheet_name="Parameter", index=False)
         skenario.to_excel(w, sheet_name="Skenario", index=False)
+        if pilihan:
+            terpilih = pd.concat([
+                skenario[(skenario["variabel"] == v) & (skenario["metode"] == m)]
+                for v, m in pilihan.items()
+            ], ignore_index=True)
+            terpilih.to_excel(w, sheet_name="Terpilih", index=False)
+        if df_proyeksi_matriks is not None:
+            df_proyeksi_matriks.to_excel(w, sheet_name="Proyeksi_Markov", index=False)
     buf.seek(0)
     return buf.getvalue()
 
 
+# =====================================================================
+# 4. APLIKASI STREAMLIT UTAMA
+# =====================================================================
 def main():
-    st.title("Dashboard Bank Jatim — Proyeksi Makroekonomi")
+    st.set_page_config(page_title="Markov SVD, Chow-Lin & Proyeksi", layout="wide")
+    st.title("Dashboard Markov 4x4, SVD, Chow-Lin & Proyeksi Makro")
 
-    uploaded = st.file_uploader("Upload makro_bulanan.xlsx (sheet Data_Bulanan)", type=["xlsx"])
-    data, sumber = muat_data_makro(uploaded)
-    st.caption(f"Sumber data aktif: {sumber} | Periode: {data.index.min().strftime('%Y-%m')} s.d. {data.index.max().strftime('%Y-%m')} | Kolom: {len(data.columns)}")
+    with st.sidebar:
+        st.header("1. Upload Data")
+        csv_file = st.file_uploader("CSV Pinjaman (no_pinjaman, bulan_ke, bucket)", type=["csv"])
+        makro_raw_file = st.file_uploader("Excel Makro Mentah (makrokonomi.xlsx)", type=["xlsx"])
+        makro_bulanan_file = st.file_uploader(
+            "Atau Excel Makro Bulanan (makro_bulanan.xlsx)", type=["xlsx"]
+        )
 
-    c1, c2, c3, c4 = st.columns(4)
-    horizon = c1.number_input("Horizon (bulan)", min_value=1, max_value=36, value=12)
-    uji = c2.number_input("Backtest (bulan)", min_value=3, max_value=24, value=12)
-    z_val = c3.number_input("Z skenario (P10/P90)", min_value=0.5, max_value=3.0, value=1.2816, step=0.05)
-    max_p = c4.selectbox("Max p/q SARIMAX", [1, 2], index=0)
+        st.header("2. Parameter Proyeksi")
+        horizon = st.slider("HORIZON (bulan)", 1, 24, 12)
+        uji = st.slider("UJI backtest (bulan)", 1, 24, 12)
+        z_val = st.number_input("Z skenario", 0.5, 3.0, 1.2816, step=0.05)
+        max_p = st.selectbox("MAX_P / MAX_Q", [1, 2, 3], index=1)
+        lag_skor = st.selectbox("Lag Makro ke Skor SVD", [0, 1, 2, 3], index=0)
 
-    if st.button("Jalankan Proyeksi 6 Model", type="primary"):
-        arah_cfg = {v: ARAH_DEFAULT.get(v, -1) for v in data.columns}
-        cfg = dict(max_p=int(max_p), max_q=int(max_p), max_sp=1, max_sq=1, max_diff=3)
-        with st.spinner("Menghitung evaluasi & proyeksi 6 model..."):
-            st.session_state["makro_hasil"] = jalankan_makro(data, int(horizon), int(uji), float(z_val), arah_cfg, cfg)
-
-    st.markdown("#### Korelasi Level vs Perubahan Bulanan")
-    fig_corr, axes = plt.subplots(1, 2, figsize=(15, 5.2))
-    for ax, mat, title in zip(
-        axes,
-        [data.corr(), data.diff().dropna().corr()],
-        ["Korelasi nilai asli (level)", "Korelasi perubahan bulanan"],
-    ):
-        im = ax.imshow(mat, cmap="RdBu_r", vmin=-1, vmax=1)
-        ax.set_xticks(range(len(mat.columns)), mat.columns, rotation=45, ha="right")
-        ax.set_yticks(range(len(mat.columns)), mat.columns)
-        ax.set_title(title)
-    fig_corr.colorbar(im, ax=axes, shrink=0.8)
-    st.pyplot(fig_corr)
-    plt.close(fig_corr)
-
-    if "makro_hasil" not in st.session_state:
-        st.info("Klik **Jalankan Proyeksi 6 Model** untuk menghitung evaluasi RMSE/MAE/MAPE_% dan skenario.")
+    if csv_file is None:
+        st.info("Upload **CSV Pinjaman** di sidebar untuk memulai analisis Markov & SVD.")
         return
 
-    evaluasi, skenario, parameter, terpilih = st.session_state["makro_hasil"]
+    df_pinjaman = pd.read_csv(csv_file, dtype={"bucket": str})
+    bulan, matriks = bangun_matriks_markov(df_pinjaman)
+    X_svd, rata, v1, skor, var_ratio, batas_bawah, batas_atas = fit_svd(bulan, matriks)
 
-    st.markdown("#### Evaluasi Backtest (RMSE, MAE, MAPE_%)")
-    st.dataframe(evaluasi.round(3), use_container_width=True)
+    # Siapkan data makro (prioritas: makro_bulanan_file -> chow-lin dari makro_raw_file)
+    data_makro = None
+    info_frek = None
+    ringkasan_cl = None
 
-    st.markdown("#### Grafik Skenario Historis + Proyeksi")
-    var_pilih = st.selectbox("Pilih variabel", list(data.columns))
-    met_default = terpilih[var_pilih]
-    met_pilih = st.selectbox("Metode proyeksi", METODE_MAKRO, index=METODE_MAKRO.index(met_default))
+    if makro_bulanan_file is not None:
+        data_makro = pd.read_excel(makro_bulanan_file, sheet_name="Data_Bulanan", index_col=0)
+        data_makro.index = pd.DatetimeIndex(pd.to_datetime(data_makro.index), freq="MS")
+    elif makro_raw_file is not None:
+        makro_raw = pd.read_excel(makro_raw_file, index_col=0)
+        makro_raw.index = pd.DatetimeIndex(pd.to_datetime(makro_raw.index), freq="MS")
+        assert makro_raw.notna().all().all(), "Ada data kosong pada file makro mentah"
+        data_makro, info_frek, ringkasan_cl = jalankan_chow_lin(makro_raw)
 
-    s_var = skenario[(skenario["variabel"] == var_pilih) & (skenario["metode"] == met_pilih)].sort_values("bulan")
-    fig_sc, ax_sc = plt.subplots(figsize=(11, 4.2))
-    ax_sc.plot(data.index, data[var_pilih], color="black", label="Historis")
-    for kol, warna in [("optimis", "green"), ("moderat", "blue"), ("pesimis", "red")]:
-        ax_sc.plot(s_var["bulan"], s_var[kol], color=warna, label=kol.capitalize())
-    ax_sc.set_title(f"{var_pilih} ({met_pilih})")
-    ax_sc.legend()
-    st.pyplot(fig_sc)
-    plt.close(fig_sc)
+    tab_markov, tab_svd, tab_chowlin, tab_model_skor, tab_proyeksi = st.tabs([
+        "1. Markov 4x4",
+        "2. SVD",
+        "3. Chow-Lin",
+        "4. Model Skor",
+        "5. Proyeksi",
+    ])
 
-    st.markdown("#### Ringkasan Parameter")
-    st.dataframe(
-        parameter[(parameter["variabel"] == var_pilih) & (parameter["metode"] == met_pilih)].round(4),
-        use_container_width=True,
-    )
+    # ---------------- TAB 1: MARKOV 4x4 ----------------
+    with tab_markov:
+        matriks_total = sum(matriks.values())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Jumlah Periode Transisi", len(bulan))
+        c2.metric("Total Observasi Transisi", int(matriks_total.values.sum()))
+        c3.metric("Variasi SVD Komponen 1", f"{var_ratio:.1%}")
 
-    st.download_button(
-        "Unduh proyeksi_makro.xlsx",
-        data=build_excel_bytes(evaluasi, parameter, skenario),
-        file_name="proyeksi_makro.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+        st.subheader("Matriks Gabungan Seluruh Bulan")
+        st.dataframe(matriks_total, use_container_width=True)
+
+        t_pilih = st.selectbox("Pilih Periode t -> t+1", options=bulan, index=0)
+        st.subheader(f"Matriks Bulan {t_pilih} -> {t_pilih + 1}")
+        st.dataframe(matriks[t_pilih], use_container_width=True)
+
+    # ---------------- TAB 2: SVD ----------------
+    with tab_svd:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Skor Min / Max", f"{skor.min():.3f} / {skor.max():.3f}")
+        c2.metric("Batas Bawah Aman", f"{batas_bawah:.3f}" if np.isfinite(batas_bawah) else "-inf")
+        c3.metric("Batas Atas Aman", f"{batas_atas:.3f}" if np.isfinite(batas_atas) else "+inf")
+
+        fig_skor = go.Figure()
+        fig_skor.add_trace(go.Scatter(x=skor.index, y=skor.values, mode="lines+markers", name="Skor SVD"))
+        fig_skor.update_layout(title="Skor SVD per Bulan (positif = memburuk)", height=340)
+        st.plotly_chart(fig_skor, use_container_width=True)
+
+        s_rek = st.slider(
+            "Simulasi Skor SVD untuk Rekonstruksi Matriks",
+            min_value=float(max(batas_bawah, skor.min() * 1.5)) if np.isfinite(batas_bawah) else float(skor.min() * 1.5),
+            max_value=float(min(batas_atas, skor.max() * 1.5)) if np.isfinite(batas_atas) else float(skor.max() * 1.5),
+            value=float(np.clip(skor.iloc[-1], batas_bawah, batas_atas)),
+            step=0.05,
+        )
+        st.dataframe(rekonstruksi(s_rek, rata, v1).round(4), use_container_width=True)
+
+    # ---------------- TAB 3: CHOW-LIN ----------------
+    with tab_chowlin:
+        if data_makro is None:
+            st.info("Upload `makrokonomi.xlsx` atau `makro_bulanan.xlsx` di sidebar untuk melihat hasil Chow-Lin.")
+        else:
+            if info_frek is not None:
+                st.subheader("Deteksi Frekuensi Variabel")
+                st.dataframe(info_frek, use_container_width=True)
+            if ringkasan_cl is not None and not ringkasan_cl.empty:
+                st.subheader("Ringkasan Model Chow-Lin")
+                st.dataframe(ringkasan_cl.round(4), use_container_width=True)
+            st.subheader("Data Makro Bulanan (Cuplikan)")
+            st.dataframe(data_makro.tail(12).round(3), use_container_width=True)
+
+    # ---------------- TAB 4: MODEL SKOR ----------------
+    with tab_model_skor:
+        if data_makro is None:
+            st.info("Upload data makro terlebih dahulu untuk menghubungkan makro ke skor SVD.")
+        else:
+            fitur_skor = st.multiselect(
+                "Variabel Makro untuk Regresi Skor SVD",
+                options=list(data_makro.columns),
+                default=list(data_makro.columns[: min(3, len(data_makro.columns))]),
+                key="fitur_skor_tab4",
+            )
+            if fitur_skor:
+                n = min(len(skor), len(data_makro))
+                y_s = pd.Series(skor.values[-n:], index=data_makro.index[-n:], name="skor")
+                X_s = data_makro.iloc[-n:][fitur_skor].copy()
+                if lag_skor > 0:
+                    X_s = X_s.shift(lag_skor)
+                    valid = X_s.notna().all(axis=1)
+                    X_s, y_s = X_s.loc[valid], y_s.loc[valid]
+                model_s = sm.OLS(y_s, sm.add_constant(X_s, has_constant="add")).fit()
+                st.write(f"R²: **{model_s.rsquared:.4f}** | Adj. R²: **{model_s.rsquared_adj:.4f}**")
+
+                fig_fit = go.Figure()
+                fig_fit.add_trace(go.Scatter(x=y_s.index, y=y_s.values, name="Aktual Skor SVD"))
+                fig_fit.add_trace(go.Scatter(x=y_s.index, y=model_s.fittedvalues, name="Fitted OLS"))
+                fig_fit.update_layout(height=340)
+                st.plotly_chart(fig_fit, use_container_width=True)
+
+    # ---------------- TAB 5: PROYEKSI ----------------
+    with tab_proyeksi:
+        if data_makro is None:
+            st.info("Upload `makro_bulanan.xlsx` atau `makrokonomi.xlsx` di sidebar untuk menjalankan tab Proyeksi.")
+        else:
+            st.subheader("Konfigurasi Arah & Pilihan Metode per Variabel")
+            arah = {v: ARAH_DEFAULT.get(v, -1) for v in data_makro.columns}
+            pilihan = {}
+            opsi_met = ["AUTO", "ARIMA", "SARIMA", "ARIMAX", "SARIMAX", "LOGISTIK", "NAIVE"]
+
+            cols = st.columns(2)
+            for i, v in enumerate(data_makro.columns):
+                with cols[i % 2]:
+                    arah[v] = st.selectbox(f"ARAH {v}", [1, -1], index=0 if arah[v] == 1 else 1, key=f"arah_{v}")
+                    pilih = st.selectbox(f"Metode {v}", opsi_met, index=0, key=f"met_{v}")
+                    if pilih != "AUTO":
+                        pilihan[v] = pilih
+
+            with st.spinner("Menghitung backtest & proyeksi multi-model..."):
+                evaluasi, skenario, parameter = jalankan_proyeksi_makro(
+                    data_makro,
+                    int(horizon),
+                    int(uji),
+                    float(z_val),
+                    int(max_p),
+                    int(max_p),
+                    1,
+                    1,
+                    tuple(sorted(arah.items())),
+                )
+
+            st.subheader("Evaluasi Backtest (RMSE, MAE, MAPE_%)")
+            st.dataframe(evaluasi.round(3), use_container_width=True)
+
+            st.subheader("Grafik Skenario Historis vs Proyeksi")
+            fig_cols = st.columns(2)
+            met_ref = {}
+            for i, v in enumerate(data_makro.columns):
+                met = pilihan.get(v) or evaluasi[
+                    (evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")
+                ].sort_values("RMSE")["metode"].iloc[0]
+                met_ref[v] = met
+                s = skenario[(skenario["variabel"] == v) & (skenario["metode"] == met)]
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(x=data_makro.index, y=data_makro[v], name="Historis", line=dict(color="black")))
+                for col, warna in [("optimis", "green"), ("moderat", "blue"), ("pesimis", "red")]:
+                    fig.add_trace(go.Scatter(x=s["bulan"], y=s[col], name=col.capitalize(), line=dict(color=warna)))
+                fig.update_layout(title=f"{v} ({met})", height=300, margin=dict(l=20, r=20, t=40, b=20))
+                fig_cols[i % 2].plotly_chart(fig, use_container_width=True)
+
+            st.subheader("Proyeksi Skor SVD & Matriks Markov 4x4")
+            sk_pilih = st.selectbox("Pilih Skenario Makro", ["optimis", "moderat", "pesimis"], index=1)
+            makro_fut = pd.DataFrame({
+                v: skenario[(skenario["variabel"] == v) & (skenario["metode"] == met_ref[v])].set_index("bulan")[sk_pilih]
+                for v in data_makro.columns
+            })
+
+            n = min(len(skor), len(data_makro))
+            y_s = pd.Series(skor.values[-n:], index=data_makro.index[-n:])
+            X_hist = data_makro.iloc[-n:].copy()
+            if lag_skor > 0:
+                X_hist = X_hist.shift(lag_skor)
+                valid = X_hist.notna().all(axis=1)
+                X_hist, y_s = X_hist.loc[valid], y_s.loc[valid]
+            ols_s = sm.OLS(y_s, sm.add_constant(X_hist, has_constant="add")).fit()
+
+            X_fut = sm.add_constant(makro_fut[X_hist.columns], has_constant="add")
+            skor_raw_fut = pd.Series(ols_s.predict(X_fut), index=makro_fut.index, name="skor_raw")
+            skor_clip_fut = skor_raw_fut.clip(batas_bawah, batas_atas).rename("skor_clip")
+
+            rows_mat = []
+            for tgl, s_r, s_c in zip(makro_fut.index, skor_raw_fut, skor_clip_fut):
+                P = rekonstruksi(float(s_c), rata, v1)
+                blok = P.copy()
+                blok.insert(0, "bucket_asal", blok.index)
+                blok.insert(0, "skor_clip", float(s_c))
+                blok.insert(0, "skor_raw", float(s_r))
+                blok.insert(0, "skenario", sk_pilih)
+                blok.insert(0, "periode", tgl.strftime("%Y-%m"))
+                rows_mat.append(blok)
+            df_proyeksi_matriks = pd.concat(rows_mat, ignore_index=True)
+
+            st.dataframe(pd.DataFrame({"skor_raw": skor_raw_fut, "skor_clip": skor_clip_fut}).round(4), use_container_width=True)
+            bln_p = st.selectbox("Pilih Bulan Proyeksi Matriks 4x4", list(makro_fut.index.strftime("%Y-%m")))
+            sub_m = df_proyeksi_matriks[df_proyeksi_matriks["periode"] == bln_p].set_index("bucket_asal")[BUCKET]
+            st.dataframe(sub_m.round(4), use_container_width=True)
+
+            excel_bytes = buat_excel_proyeksi(evaluasi, skenario, parameter, pilihan, df_proyeksi_matriks)
+            st.download_button(
+                label="Download proyeksi_makro.xlsx",
+                data=excel_bytes,
+                file_name="proyeksi_makro.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
 
-try:
+if __name__ == "__main__":
     main()
-except Exception as err:
-    st.error("Terjadi error saat menjalankan aplikasi:")
-    st.exception(err)
