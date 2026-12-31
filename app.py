@@ -4,13 +4,16 @@ import warnings
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.express as px
 import statsmodels.api as sm
 import streamlit as st
+from scipy.stats import pearsonr, spearmanr
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss
 from sklearn.model_selection import TimeSeriesSplit
+from statsmodels.stats.multitest import multipletests
 from statsmodels.tsa.statespace.sarimax import SARIMAX
-from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import adfuller, kpss
 
 warnings.filterwarnings("ignore")
 
@@ -124,6 +127,188 @@ def evaluasi_rekonstruksi_svd(bulan, matriks, X_svd, rata, v1, skor):
         "selisih_prob": selisih_prob,
         "err_periode": df_err_periode,
     }
+
+
+# =====================================================================
+# 1B. CCI & KORELASI MAKROEKONOMI
+# =====================================================================
+@st.cache_data(show_spinner=False)
+def hitung_cci_dari_svd(X_svd: pd.DataFrame, rata: pd.Series, v1: np.ndarray, data_makro: pd.DataFrame | None = None):
+    X_centered = X_svd - rata
+    CCI_raw = X_centered.dot(v1)
+    std_raw = float(CCI_raw.std(ddof=1)) if len(CCI_raw) > 1 else 1.0
+    Z_CCI = (CCI_raw - CCI_raw.mean()) / (std_raw if std_raw > 0 else 1.0)
+
+    df_cci = pd.DataFrame({
+        "bulan_ke": [int(x) for x in X_svd.index],
+        "CCI_raw": CCI_raw.to_numpy(dtype=float),
+        "Z_CCI": Z_CCI.to_numpy(dtype=float),
+    })
+
+    if data_makro is not None and len(data_makro) > 0:
+        n = min(len(df_cci), len(data_makro))
+        df_cci = df_cci.iloc[-n:].copy().reset_index(drop=True)
+        df_cci["periode_tujuan"] = pd.to_datetime(data_makro.index[-n:]).to_period("M").to_timestamp()
+    else:
+        df_cci["periode_tujuan"] = df_cci["bulan_ke"]
+
+    df_loading = pd.DataFrame({
+        "variabel": X_svd.columns,
+        "loading": v1,
+    }).sort_values("loading", ascending=False).reset_index(drop=True)
+
+    return df_cci, df_loading
+
+
+@st.cache_data(show_spinner=False)
+def analisis_korelasi_cci_makro(
+    cci_bulanan: pd.DataFrame,
+    data_makro: pd.DataFrame,
+    gunakan_gdp_unemp: bool = False,
+):
+    df_makro_t = data_makro.copy()
+    df_makro_t = df_makro_t.sort_index()
+    df_makro_t["periode_tujuan"] = pd.to_datetime(df_makro_t.index).to_period("M").to_timestamp()
+    df_makro_t = df_makro_t.reset_index(drop=True)
+
+    # Transformasi sesuai variabel yang tersedia di data_makro
+    waktu = np.arange(len(df_makro_t), dtype=float)
+    variabel_makro = []
+    if "GDP" in df_makro_t.columns:
+        gdp_clean = df_makro_t["GDP"].interpolate(limit_direction="both")
+        df_makro_t["GDP_detrended"] = sm.OLS(gdp_clean, sm.add_constant(waktu)).fit().resid
+        variabel_makro.append("GDP_detrended")
+    if "GOLD" in df_makro_t.columns:
+        df_makro_t["GOLD_logdiff"] = np.log(df_makro_t["GOLD"].where(df_makro_t["GOLD"] > 0)).diff()
+        variabel_makro.append("GOLD_logdiff")
+    if "INDEX HOUSE" in df_makro_t.columns:
+        df_makro_t["INDEX HOUSE_diff"] = df_makro_t["INDEX HOUSE"].diff()
+        variabel_makro.append("INDEX HOUSE_diff")
+    if "INFLASI" in df_makro_t.columns:
+        df_makro_t["INFLASI_level"] = df_makro_t["INFLASI"]
+        variabel_makro.append("INFLASI_level")
+    if "INTEREST RATE" in df_makro_t.columns:
+        df_makro_t["INTEREST RATE_diff"] = df_makro_t["INTEREST RATE"].diff()
+        variabel_makro.append("INTEREST RATE_diff")
+    if "KURS" in df_makro_t.columns:
+        df_makro_t["KURS_diff"] = df_makro_t["KURS"].diff()
+        variabel_makro.append("KURS_diff")
+    if "OIL BRENT" in df_makro_t.columns:
+        df_makro_t["OIL BRENT_diff"] = df_makro_t["OIL BRENT"].diff()
+        variabel_makro.append("OIL BRENT_diff")
+    if "UNEMPLOYMENT" in df_makro_t.columns:
+        df_makro_t["UNEMPLOYMENT_diff"] = df_makro_t["UNEMPLOYMENT"].diff()
+        variabel_makro.append("UNEMPLOYMENT_diff")
+
+    df_analisis_cci = pd.merge(
+        cci_bulanan,
+        df_makro_t,
+        on="periode_tujuan",
+        how="inner",
+        suffixes=("", "_makro"),
+    ).sort_values("periode_tujuan").reset_index(drop=True)
+    df_analisis_cci["Z_CCI_diff"] = df_analisis_cci["Z_CCI"].diff()
+
+    # Uji Stasioneritas ADF & KPSS
+    hasil_uji = []
+    for nama_u, s_u, reg_u in [
+        ("Z_CCI (level)", df_analisis_cci["Z_CCI"].dropna(), "c"),
+        ("Z_CCI_diff", df_analisis_cci["Z_CCI_diff"].dropna(), "c"),
+    ]:
+        try:
+            p_adf = float(adfuller(s_u, regression=reg_u, autolag="AIC")[1]) if len(s_u) >= 8 else np.nan
+        except Exception:
+            p_adf = np.nan
+        try:
+            p_kpss = float(kpss(s_u, regression=reg_u, nlags="auto")[1]) if len(s_u) >= 8 else np.nan
+        except Exception:
+            p_kpss = np.nan
+        hasil_uji.append({"variabel": nama_u, "ADF_p_value": p_adf, "KPSS_p_value": p_kpss})
+
+    for v in variabel_makro:
+        s_u = df_makro_t[v].dropna()
+        reg_u = "ct" if v == "GDP_detrended" else "c"
+        try:
+            p_adf = float(adfuller(s_u, regression=reg_u, autolag="AIC")[1]) if len(s_u) >= 8 else np.nan
+        except Exception:
+            p_adf = np.nan
+        try:
+            p_kpss = float(kpss(s_u, regression=reg_u, nlags="auto")[1]) if len(s_u) >= 8 else np.nan
+        except Exception:
+            p_kpss = np.nan
+        hasil_uji.append({"variabel": v, "ADF_p_value": p_adf, "KPSS_p_value": p_kpss})
+    df_uji_makro = pd.DataFrame(hasil_uji)
+
+    if gunakan_gdp_unemp:
+        var_final = variabel_makro
+    else:
+        var_final = [v for v in variabel_makro if v not in ("GDP_detrended", "UNEMPLOYMENT_diff")]
+
+    df_korelasi_cci = (
+        df_analisis_cci[["periode_tujuan", "Z_CCI_diff"] + var_final]
+        .dropna()
+        .sort_values("periode_tujuan")
+        .reset_index(drop=True)
+    )
+
+    # Korelasi Pearson & Spearman + Holm
+    rows_kor = []
+    for v in var_final:
+        x = df_korelasi_cci["Z_CCI_diff"].to_numpy(dtype=float)
+        y = df_korelasi_cci[v].to_numpy(dtype=float)
+        if len(x) >= 4 and np.std(x) > 0 and np.std(y) > 0:
+            p_corr, p_p = pearsonr(x, y)
+            s_corr, s_p = spearmanr(x, y)
+        else:
+            p_corr = p_p = s_corr = s_p = np.nan
+        rows_kor.append({
+            "variabel": v,
+            "Pearson_corr": p_corr,
+            "Pearson_p_value": p_p,
+            "Spearman_corr": s_corr,
+            "Spearman_p_value": s_p,
+        })
+    df_hasil_korelasi = pd.DataFrame(rows_kor)
+    if not df_hasil_korelasi.empty and df_hasil_korelasi["Pearson_p_value"].notna().any():
+        mask_p = df_hasil_korelasi["Pearson_p_value"].notna()
+        df_hasil_korelasi["Pearson_p_Holm"] = np.nan
+        df_hasil_korelasi["Spearman_p_Holm"] = np.nan
+        df_hasil_korelasi.loc[mask_p, "Pearson_p_Holm"] = multipletests(
+            df_hasil_korelasi.loc[mask_p, "Pearson_p_value"], method="holm"
+        )[1]
+        df_hasil_korelasi.loc[mask_p, "Spearman_p_Holm"] = multipletests(
+            df_hasil_korelasi.loc[mask_p, "Spearman_p_value"], method="holm"
+        )[1]
+
+    # Analisis Lag 1-3 bulan + Holm
+    rows_lag = []
+    for v in var_final:
+        for lag in [1, 2, 3]:
+            tmp = df_korelasi_cci[["Z_CCI_diff", v]].copy()
+            tmp["makro_lag"] = tmp[v].shift(lag)
+            tmp = tmp.dropna()
+            if len(tmp) >= 4 and tmp["Z_CCI_diff"].std() > 0 and tmp["makro_lag"].std() > 0:
+                r, p = pearsonr(tmp["Z_CCI_diff"], tmp["makro_lag"])
+            else:
+                r = p = np.nan
+            rows_lag.append({
+                "variabel": v,
+                "lag_bulan": lag,
+                "Pearson_r": r,
+                "p_value": p,
+            })
+    df_hasil_lag = pd.DataFrame(rows_lag)
+    if not df_hasil_lag.empty and df_hasil_lag["p_value"].notna().any():
+        mask_l = df_hasil_lag["p_value"].notna()
+        df_hasil_lag["p_value_Holm"] = np.nan
+        df_hasil_lag.loc[mask_l, "p_value_Holm"] = multipletests(
+            df_hasil_lag.loc[mask_l, "p_value"], method="holm"
+        )[1]
+        df_hasil_lag["kesimpulan"] = np.where(
+            df_hasil_lag["p_value_Holm"] < 0.05, "Signifikan", "Tidak signifikan"
+        )
+
+    return df_analisis_cci, df_korelasi_cci, df_uji_makro, df_hasil_korelasi, df_hasil_lag
 
 
 # =====================================================================
@@ -543,12 +728,13 @@ def main():
     bulan, matriks = bangun_matriks_markov(df_pinjaman)
     X_svd, rata, v1, skor, var_ratio, batas_bawah, batas_atas = fit_svd(bulan, matriks)
 
-    tab_markov, tab_svd, tab_chowlin, tab_model_skor, tab_proyeksi = st.tabs([
+    tab_markov, tab_svd, tab_chowlin, tab_model_skor, tab_proyeksi, tab_cci = st.tabs([
         "1. Markov 4x4",
         "2. SVD",
         "3. Chow-Lin",
         "4. Model Skor",
         "5. Proyeksi",
+        "6. CCI & Korelasi",
     ])
 
     # ---------------- TAB 1: MARKOV 4x4 ----------------
@@ -925,6 +1111,97 @@ def main():
                     file_name="proyeksi_makro.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
+
+    # ---------------- TAB 6: CCI & KORELASI MAKRO ----------------
+    with tab_cci:
+        st.subheader("Credit Condition Index (CCI) & Korelasi Makroekonomi")
+        cci_bulanan, df_loading = hitung_cci_dari_svd(X_svd, rata, v1, data_makro)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Variasi Komponen 1 (SVD)", f"{var_ratio:.2%}")
+        c2.metric("Loading 3->D", f"{v1[LABEL.index('3->D')]:.4f}")
+        c3.metric("Z_CCI Min / Max", f"{cci_bulanan['Z_CCI'].min():.3f} / {cci_bulanan['Z_CCI'].max():.3f}")
+        c4.metric("Jumlah Observasi CCI", len(cci_bulanan))
+
+        fig_cci = go.Figure()
+        fig_cci.add_trace(
+            go.Scatter(
+                x=cci_bulanan["periode_tujuan"],
+                y=cci_bulanan["Z_CCI"],
+                mode="lines+markers",
+                name="Z_CCI",
+            )
+        )
+        fig_cci.add_hline(y=0, line_dash="dash", line_color="gray")
+        fig_cci.update_layout(
+            title="Pergerakan Z_CCI Bulanan (Positif = Risiko Kredit Memburuk)",
+            xaxis_title="Periode",
+            yaxis_title="Z_CCI",
+            height=340,
+        )
+        st.plotly_chart(fig_cci, use_container_width=True)
+
+        col_l, col_r = st.columns([1.2, 1])
+        with col_l:
+            fig_load = px.bar(
+                df_loading,
+                x="loading",
+                y="variabel",
+                orientation="h",
+                title="Loading SVD Komponen Pertama (v1)",
+            )
+            fig_load.update_layout(yaxis={"categoryorder": "total ascending"}, height=360)
+            st.plotly_chart(fig_load, use_container_width=True)
+        with col_r:
+            st.caption("Data CCI Bulanan")
+            st.dataframe(cci_bulanan.round(4), use_container_width=True, height=360)
+
+        if data_makro is None:
+            st.info("Upload `makrokonomi.xlsx` atau `makro_bulanan.xlsx` di sidebar untuk melihat korelasi CCI dengan makroekonomi.")
+        else:
+            gunakan_extra = st.checkbox(
+                "Sertakan GDP_detrended & UNEMPLOYMENT_diff dalam uji korelasi",
+                value=False,
+                key="cci_extra_var",
+            )
+            df_analisis_cci, df_korelasi_cci, df_uji_makro, df_hasil_korelasi, df_hasil_lag = (
+                analisis_korelasi_cci_makro(cci_bulanan, data_makro, gunakan_gdp_unemp=gunakan_extra)
+            )
+
+            with st.expander("Lihat Hasil Uji Stasioneritas (ADF & KPSS)"):
+                st.dataframe(df_uji_makro.round(4), use_container_width=True)
+
+            st.subheader("Korelasi Pearson & Spearman (`Z_CCI_diff` vs Makroekonomi)")
+            st.dataframe(df_hasil_korelasi.round(4), use_container_width=True)
+
+            st.subheader("Analisis Lag Makroekonomi (1–3 Bulan + Koreksi Holm)")
+            if not df_hasil_lag.empty:
+                piv_lag = df_hasil_lag.pivot(index="variabel", columns="lag_bulan", values="Pearson_r")
+                fig_lag = px.imshow(
+                    piv_lag,
+                    text_auto=".3f",
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1,
+                    zmax=1,
+                    title="Heatmap Korelasi Pearson (Lag 1–3 Bulan)",
+                )
+                st.plotly_chart(fig_lag, use_container_width=True)
+                st.dataframe(df_hasil_lag.sort_values("p_value_Holm").round(4), use_container_width=True)
+
+            buf_cci = io.BytesIO()
+            with pd.ExcelWriter(buf_cci, engine="openpyxl") as writer:
+                df_analisis_cci.to_excel(writer, sheet_name="Data_CCI_Makro", index=False)
+                df_korelasi_cci.to_excel(writer, sheet_name="Data_Korelasi", index=False)
+                df_hasil_korelasi.to_excel(writer, sheet_name="Korelasi", index=False)
+                df_hasil_lag.to_excel(writer, sheet_name="Analisis_Lag", index=False)
+                df_uji_makro.to_excel(writer, sheet_name="Uji_Stasioneritas", index=False)
+            buf_cci.seek(0)
+            st.download_button(
+                label="Download hasil_analisis_CCI.xlsx",
+                data=buf_cci.getvalue(),
+                file_name="hasil_analisis_CCI.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
 
 if __name__ == "__main__":
