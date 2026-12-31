@@ -704,7 +704,7 @@ def main():
                 fig_fit.update_layout(height=340)
                 st.plotly_chart(fig_fit, use_container_width=True)
 
-# ---------------- TAB 5: PROYEKSI ----------------
+    # ---------------- TAB 5: PROYEKSI ----------------
     with tab_proyeksi:
         if data_makro is None:
             st.info("Upload `makro_bulanan.xlsx` atau `makrokonomi.xlsx` di sidebar untuk menjalankan tab Proyeksi.")
@@ -839,3 +839,7 @@ def main():
                     file_name="proyeksi_makro.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
+
+
+if __name__ == "__main__":
+    main()
