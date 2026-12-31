@@ -777,26 +777,112 @@ def main():
                 st.subheader("Evaluasi Backtest (RMSE, MAE, MAPE_%)")
                 st.dataframe(evaluasi.round(3), use_container_width=True)
 
-                st.subheader("Grafik Skenario Historis vs Proyeksi")
+                st.subheader("Grafik Skenario Historis vs Proyeksi (Pilih Metode per Variabel)")
+                daftar_metode = sorted(skenario["metode"].unique())
                 fig_cols = st.columns(2)
                 met_ref = {}
                 for i, v in enumerate(data_makro.columns):
                     sub_ev = evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")]
                     if sub_ev.empty:
                         sub_ev = evaluasi[evaluasi["variabel"] == v]
-                    met = pilihan.get(v) or sub_ev.sort_values("RMSE")["metode"].iloc[0]
-                    met_ref[v] = met
+                    met_default = pilihan.get(v) or sub_ev.sort_values("RMSE")["metode"].iloc[0]
+                    idx_def = daftar_metode.index(met_default) if met_default in daftar_metode else 0
 
-                    s = skenario[(skenario["variabel"] == v) & (skenario["metode"] == met)]
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=data_makro.index, y=data_makro[v], name="Historis", line=dict(color="black")))
-                    for col, warna in [("optimis", "green"), ("moderat", "blue"), ("pesimis", "red")]:
-                        fig.add_trace(go.Scatter(x=s["bulan"], y=s[col], name=col.capitalize(), line=dict(color=warna)))
-                    fig.update_layout(title=f"{v} ({met})", height=300, margin=dict(l=20, r=20, t=40, b=20))
-                    fig_cols[i % 2].plotly_chart(fig, use_container_width=True)
+                    with fig_cols[i % 2]:
+                        met_grafik = st.selectbox(
+                            f"Grafik {v}",
+                            daftar_metode,
+                            index=idx_def,
+                            key=f"grafik_met_{v}",
+                        )
+                        met_ref[v] = met_grafik
+
+                        s = skenario[(skenario["variabel"] == v) & (skenario["metode"] == met_grafik)]
+                        fig = go.Figure()
+                        fig.add_trace(go.Scatter(x=data_makro.index, y=data_makro[v], name="Historis", line=dict(color="black")))
+                        for col, warna in [("optimis", "green"), ("moderat", "blue"), ("pesimis", "red")]:
+                            fig.add_trace(go.Scatter(x=s["bulan"], y=s[col], name=col.capitalize(), line=dict(color=warna)))
+                        fig.update_layout(title=f"{v} ({met_grafik})", height=300, margin=dict(l=20, r=20, t=40, b=20))
+                        st.plotly_chart(fig, use_container_width=True)
+
+                st.subheader("Bagan Estimasi Parameter (Pilih Metode Forecast per Variabel)")
+                daftar_metode_param = sorted(parameter["metode"].unique()) if not parameter.empty else daftar_metode
+                param_cols = st.columns(2)
+                met_param_ref = {}
+                for i, v in enumerate(data_makro.columns):
+                    met_def_p = met_ref.get(v, daftar_metode_param[0])
+                    idx_p = daftar_metode_param.index(met_def_p) if met_def_p in daftar_metode_param else 0
+
+                    with param_cols[i % 2]:
+                        met_p = st.selectbox(
+                            f"Parameter {v}",
+                            daftar_metode_param,
+                            index=idx_p,
+                            key=f"param_met_{v}",
+                        )
+                        met_param_ref[v] = met_p
+
+                        sub_p = parameter[(parameter["variabel"] == v) & (parameter["metode"] == met_p)].copy()
+                        if sub_p.empty:
+                            st.caption(f"Tidak ada estimasi parameter untuk {v} ({met_p}).")
+                        else:
+                            spes = sub_p["spesifikasi"].iloc[0]
+                            warna_bar = [
+                                "seagreen" if (pd.isna(p) or p < 0.05) else "indianred"
+                                for p in sub_p["p_value"]
+                            ]
+                            fig_p = go.Figure(
+                                data=[go.Bar(
+                                    x=sub_p["parameter"],
+                                    y=sub_p["nilai"],
+                                    marker_color=warna_bar,
+                                    text=sub_p["nilai"].round(4),
+                                    textposition="auto",
+                                )]
+                            )
+                            fig_p.update_layout(
+                                title=f"{v} — {met_p} ({spes})",
+                                xaxis_title="Parameter",
+                                yaxis_title="Estimasi Nilai",
+                                height=300,
+                                margin=dict(l=20, r=20, t=45, b=20),
+                            )
+                            st.plotly_chart(fig_p, use_container_width=True)
+                            st.dataframe(
+                                sub_p[["parameter", "nilai", "p_value"]].round(4),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+
+                st.subheader("Tabel Proyeksi Skenario (Optimis, Moderat & Pesimis)")
+                sk_tabel = skenario.copy()
+                sk_tabel["bulan"] = pd.to_datetime(sk_tabel["bulan"]).dt.strftime("%Y-%m")
+                sk_tabel["metode_aktif_grafik"] = sk_tabel["variabel"].map(met_ref)
+
+                f_cols = st.columns(2)
+                var_filter = f_cols[0].multiselect(
+                    "Filter Variabel Tabel Proyeksi",
+                    options=list(data_makro.columns),
+                    default=list(data_makro.columns),
+                    key="var_filter_proyeksi",
+                )
+                hanya_grafik = f_cols[1].checkbox(
+                    "Tampilkan hanya metode yang dipilih di grafik",
+                    value=True,
+                    key="hanya_grafik_proyeksi",
+                )
+
+                sk_tampil = sk_tabel[sk_tabel["variabel"].isin(var_filter)].copy()
+                if hanya_grafik:
+                    sk_tampil = sk_tampil[sk_tampil["metode"] == sk_tampil["metode_aktif_grafik"]]
+
+                sk_tampil = sk_tampil[["variabel", "metode", "bulan", "optimis", "moderat", "pesimis"]].sort_values(
+                    ["variabel", "metode", "bulan"]
+                )
+                st.dataframe(sk_tampil.round(4), use_container_width=True)
 
                 st.subheader("Proyeksi Skor SVD & Matriks Markov 4x4")
-                sk_pilih = st.selectbox("Pilih Skenario Makro", ["optimis", "moderat", "pesimis"], index=1)
+                sk_pilih = st.selectbox("Pilih Skenario Makro untuk Matriks Markov", ["optimis", "moderat", "pesimis"], index=1)
                 makro_fut = pd.DataFrame({
                     v: skenario[(skenario["variabel"] == v) & (skenario["metode"] == met_ref[v])].set_index("bulan")[sk_pilih]
                     for v in data_makro.columns
