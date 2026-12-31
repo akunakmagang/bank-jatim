@@ -890,7 +890,7 @@ def main():
                 fig_fit.update_layout(height=340)
                 st.plotly_chart(fig_fit, use_container_width=True)
 
-    # ---------------- TAB 5: PROYEKSI ----------------
+# ---------------- TAB 5: PROYEKSI ----------------
     with tab_proyeksi:
         if data_makro is None:
             st.info("Upload `makro_bulanan.xlsx` atau `makrokonomi.xlsx` di sidebar untuk menjalankan tab Proyeksi.")
@@ -908,44 +908,120 @@ def main():
                     if pilih != "AUTO":
                         pilihan[v] = pilih
 
-            makro_sig = (
+            fit_sig = (
                 tuple(data_makro.columns),
                 str(data_makro.index[0]),
                 str(data_makro.index[-1]),
                 len(data_makro),
                 int(horizon),
                 int(uji),
-                float(z_val),
                 int(max_p),
                 int(max_sp),
                 int(max_sq),
                 int(max_diff),
-                tuple(sorted(arah.items())),
             )
+
+            makro_sig = fit_sig + (float(z_val), tuple(sorted(arah.items())))
+
+            # --- Precompute Offline (Load .parquet / .xlsx) ---
+            with st.expander("Precompute Cache (Muat Hasil .parquet / .xlsx)"):
+                pre_file = st.file_uploader(
+                    "Upload file precompute proyeksi (.parquet atau .xlsx)",
+                    type=["parquet", "xlsx"],
+                    key="upload_precompute_proyeksi",
+                )
+                if pre_file is not None and st.button("Terapkan File Precompute", key="btn_use_precompute"):
+                    try:
+                        prev_state = st.session_state.get("hasil_proyeksi", {})
+                        if pre_file.name.endswith(".parquet"):
+                            df_pre = pd.read_parquet(pre_file)
+                            df_pre["bulan"] = pd.to_datetime(df_pre["bulan"])
+                            st.session_state["hasil_proyeksi"] = {
+                                "fit_sig": fit_sig,
+                                "sig": makro_sig,
+                                "evaluasi": prev_state.get("evaluasi", pd.DataFrame()),
+                                "skenario": df_pre,
+                                "parameter": prev_state.get("parameter", pd.DataFrame()),
+                                "source": f"precompute:{pre_file.name}",
+                            }
+                        else:
+                            xl_pre = pd.ExcelFile(pre_file)
+                            ev_pre = pd.read_excel(pre_file, sheet_name="Evaluasi") if "Evaluasi" in xl_pre.sheet_names else pd.DataFrame()
+                            sk_pre = pd.read_excel(pre_file, sheet_name="Skenario") if "Skenario" in xl_pre.sheet_names else pd.DataFrame()
+                            pr_pre = pd.read_excel(pre_file, sheet_name="Parameter") if "Parameter" in xl_pre.sheet_names else pd.DataFrame()
+                            if not sk_pre.empty and "bulan" in sk_pre.columns:
+                                sk_pre["bulan"] = pd.to_datetime(sk_pre["bulan"])
+                            st.session_state["hasil_proyeksi"] = {
+                                "fit_sig": fit_sig,
+                                "sig": makro_sig,
+                                "evaluasi": ev_pre,
+                                "skenario": sk_pre,
+                                "parameter": pr_pre,
+                                "source": f"precompute:{pre_file.name}",
+                            }
+                        st.success(f"Hasil precompute dari `{pre_file.name}` berhasil dimuat.")
+                    except Exception as e:
+                        st.error(f"Gagal memuat file precompute: {e}")
 
             klik_jalan = st.button("Jalankan Proyeksi", type="primary")
             if klik_jalan:
                 try:
-                    with st.spinner("Menghitung backtest & proyeksi multi-model..."):
-                        data_clean = data_makro.select_dtypes(include=[np.number]).dropna(how="all")
-                        evaluasi, skenario, parameter = jalankan_proyeksi_makro(
-                            data_clean,
-                            int(horizon),
-                            int(uji),
-                            float(z_val),
-                            int(max_p),
-                            int(max_p),
-                            int(max_sp),
-                            int(max_sq),
-                            int(max_diff),
-                            tuple(sorted(arah.items())),
-                        )
-                        st.session_state["hasil_proyeksi"] = {
-                            "sig": makro_sig,
-                            "evaluasi": evaluasi,
-                            "skenario": skenario,
-                            "parameter": parameter,
-                        }
+                    data_clean = data_makro.select_dtypes(include=[np.number]).dropna(how="all")
+                    state_prev = st.session_state.get("hasil_proyeksi")
+
+                    progress_bar = st.progress(0, text="Menyiapkan fitting model...")
+                    status_txt = st.empty()
+
+                    if (
+                        state_prev
+                        and state_prev.get("fit_sig") == fit_sig
+                        and "hasil_raw" in state_prev
+                    ):
+                        status_txt.info("Memakai cache fit model yang sama; hanya menghitung ulang skenario ARAH & Z.")
+                        evaluasi = state_prev["evaluasi"]
+                        hasil_raw = state_prev["hasil_raw"]
+                        parameter = state_prev["parameter"]
+                        progress_bar.progress(85, text="Merakit skenario...")
+                    else:
+                        cols_num = list(data_clean.columns)
+                        evaluasi_list, parameter_list, hasil_raw = [], [], {}
+
+                        for idx_v, v in enumerate(cols_num):
+                            status_txt.text(f"Fitting variabel {idx_v + 1}/{len(cols_num)}: {v}")
+                            ev_v, h_v, pr_v = fit_semua_model_proyeksi(
+                                data_clean[[v]],
+                                int(horizon),
+                                int(uji),
+                                int(max_p),
+                                int(max_p),
+                                int(max_sp),
+                                int(max_sq),
+                                int(max_diff),
+                            )
+                            evaluasi_list.append(ev_v)
+                            parameter_list.append(pr_v)
+                            for met, isi in h_v.items():
+                                hasil_raw.setdefault(met, {}).update(isi)
+                            pct = int(((idx_v + 1) / max(1, len(cols_num))) * 85)
+                            progress_bar.progress(pct, text=f"Selesai fitting {v} ({pct}%)")
+
+                        evaluasi = pd.concat(evaluasi_list, ignore_index=True).sort_values(["variabel", "RMSE"])
+                        parameter = pd.concat(parameter_list, ignore_index=True)
+
+                    status_txt.text("Merakit skenario optimis, moderat, dan pesimis...")
+                    skenario = rakit_skenario_dari_hasil(hasil_raw, float(z_val), arah)
+                    progress_bar.progress(100, text="Proyeksi selesai.")
+                    status_txt.empty()
+
+                    st.session_state["hasil_proyeksi"] = {
+                        "fit_sig": fit_sig,
+                        "sig": makro_sig,
+                        "hasil_raw": hasil_raw,
+                        "evaluasi": evaluasi,
+                        "skenario": skenario,
+                        "parameter": parameter,
+                        "source": "live",
+                    }
                 except Exception as e:
                     st.error(f"Gagal menjalankan proyeksi: {e}")
 
@@ -954,24 +1030,30 @@ def main():
                 st.info("Klik **Jalankan Proyeksi** untuk menghitung backtest, skenario, dan matriks Markov.")
             else:
                 if hasil_state.get("sig") != makro_sig:
-                    st.warning("Parameter atau data makro berubah sejak perhitungan terakhir. Klik **Jalankan Proyeksi** lagi untuk memperbarui, atau lihat hasil sebelumnya di bawah.")
+                    if hasil_state.get("fit_sig") == fit_sig and "hasil_raw" in hasil_state:
+                        st.info("ARAH atau Z berubah: klik **Jalankan Proyeksi** untuk merakit ulang skenario secara instan tanpa re-fit model.")
+                    else:
+                        st.warning("Parameter atau data makro berubah sejak perhitungan terakhir. Klik **Jalankan Proyeksi** lagi untuk memperbarui, atau lihat hasil sebelumnya di bawah.")
 
                 evaluasi = hasil_state["evaluasi"]
                 skenario = hasil_state["skenario"]
                 parameter = hasil_state["parameter"]
 
                 st.subheader("Evaluasi Backtest (RMSE, MAE, MAPE_%)")
-                st.dataframe(evaluasi.round(3), use_container_width=True)
+                if evaluasi.empty:
+                    st.caption("Data evaluasi backtest tidak tersedia pada file precompute ini.")
+                else:
+                    st.dataframe(evaluasi.round(3), use_container_width=True)
 
                 st.subheader("Grafik Skenario Historis vs Proyeksi (Pilih Metode per Variabel)")
                 daftar_metode = sorted(skenario["metode"].unique())
                 fig_cols = st.columns(2)
                 met_ref = {}
                 for i, v in enumerate(data_makro.columns):
-                    sub_ev = evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")]
-                    if sub_ev.empty:
+                    sub_ev = evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")] if not evaluasi.empty else pd.DataFrame()
+                    if sub_ev.empty and not evaluasi.empty:
                         sub_ev = evaluasi[evaluasi["variabel"] == v]
-                    met_default = pilihan.get(v) or sub_ev.sort_values("RMSE")["metode"].iloc[0]
+                    met_default = pilihan.get(v) or (sub_ev.sort_values("RMSE")["metode"].iloc[0] if not sub_ev.empty else daftar_metode[0])
                     idx_def = daftar_metode.index(met_default) if met_default in daftar_metode else 0
 
                     with fig_cols[i % 2]:
@@ -992,53 +1074,56 @@ def main():
                         st.plotly_chart(fig, use_container_width=True)
 
                 st.subheader("Bagan Estimasi Parameter (Pilih Metode Forecast per Variabel)")
-                daftar_metode_param = sorted(parameter["metode"].unique()) if not parameter.empty else daftar_metode
-                param_cols = st.columns(2)
-                met_param_ref = {}
-                for i, v in enumerate(data_makro.columns):
-                    met_def_p = met_ref.get(v, daftar_metode_param[0])
-                    idx_p = daftar_metode_param.index(met_def_p) if met_def_p in daftar_metode_param else 0
+                if parameter.empty:
+                    st.caption("Estimasi parameter tidak tersedia pada file precompute ini.")
+                else:
+                    daftar_metode_param = sorted(parameter["metode"].unique())
+                    param_cols = st.columns(2)
+                    met_param_ref = {}
+                    for i, v in enumerate(data_makro.columns):
+                        met_def_p = met_ref.get(v, daftar_metode_param[0])
+                        idx_p = daftar_metode_param.index(met_def_p) if met_def_p in daftar_metode_param else 0
 
-                    with param_cols[i % 2]:
-                        met_p = st.selectbox(
-                            f"Parameter {v}",
-                            daftar_metode_param,
-                            index=idx_p,
-                            key=f"param_met_{v}",
-                        )
-                        met_param_ref[v] = met_p
+                        with param_cols[i % 2]:
+                            met_p = st.selectbox(
+                                f"Parameter {v}",
+                                daftar_metode_param,
+                                index=idx_p,
+                                key=f"param_met_{v}",
+                            )
+                            met_param_ref[v] = met_p
 
-                        sub_p = parameter[(parameter["variabel"] == v) & (parameter["metode"] == met_p)].copy()
-                        if sub_p.empty:
-                            st.caption(f"Tidak ada estimasi parameter untuk {v} ({met_p}).")
-                        else:
-                            spes = sub_p["spesifikasi"].iloc[0]
-                            warna_bar = [
-                                "seagreen" if (pd.isna(p) or p < 0.05) else "indianred"
-                                for p in sub_p["p_value"]
-                            ]
-                            fig_p = go.Figure(
-                                data=[go.Bar(
-                                    x=sub_p["parameter"],
-                                    y=sub_p["nilai"],
-                                    marker_color=warna_bar,
-                                    text=sub_p["nilai"].round(4),
-                                    textposition="auto",
-                                )]
-                            )
-                            fig_p.update_layout(
-                                title=f"{v} — {met_p} ({spes})",
-                                xaxis_title="Parameter",
-                                yaxis_title="Estimasi Nilai",
-                                height=300,
-                                margin=dict(l=20, r=20, t=45, b=20),
-                            )
-                            st.plotly_chart(fig_p, use_container_width=True)
-                            st.dataframe(
-                                sub_p[["parameter", "nilai", "p_value"]].round(4),
-                                use_container_width=True,
-                                hide_index=True,
-                            )
+                            sub_p = parameter[(parameter["variabel"] == v) & (parameter["metode"] == met_p)].copy()
+                            if sub_p.empty:
+                                st.caption(f"Tidak ada estimasi parameter untuk {v} ({met_p}).")
+                            else:
+                                spes = sub_p["spesifikasi"].iloc[0]
+                                warna_bar = [
+                                    "seagreen" if (pd.isna(p) or p < 0.05) else "indianred"
+                                    for p in sub_p["p_value"]
+                                ]
+                                fig_p = go.Figure(
+                                    data=[go.Bar(
+                                        x=sub_p["parameter"],
+                                        y=sub_p["nilai"],
+                                        marker_color=warna_bar,
+                                        text=sub_p["nilai"].round(4),
+                                        textposition="auto",
+                                    )]
+                                )
+                                fig_p.update_layout(
+                                    title=f"{v} — {met_p} ({spes})",
+                                    xaxis_title="Parameter",
+                                    yaxis_title="Estimasi Nilai",
+                                    height=300,
+                                    margin=dict(l=20, r=20, t=45, b=20),
+                                )
+                                st.plotly_chart(fig_p, use_container_width=True)
+                                st.dataframe(
+                                    sub_p[["parameter", "nilai", "p_value"]].round(4),
+                                    use_container_width=True,
+                                    hide_index=True,
+                                )
 
                 st.subheader("Tabel Proyeksi Skenario (Optimis, Moderat & Pesimis)")
                 sk_tabel = skenario.copy()
@@ -1111,7 +1196,6 @@ def main():
                     file_name="proyeksi_makro.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
-
     # ---------------- TAB 6: CCI & KORELASI MAKRO ----------------
     with tab_cci:
         st.subheader("Credit Condition Index (CCI) & Korelasi Makroekonomi")
