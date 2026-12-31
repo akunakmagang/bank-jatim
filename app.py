@@ -33,17 +33,24 @@ ARAH_DEFAULT = {
 # =====================================================================
 # 1. MARKOV & SVD
 # =====================================================================
-def bangun_matriks_markov(df: pd.DataFrame):
-    df = df.copy()
-    df["bucket"] = df["bucket"].astype(str).str.strip().str.upper()
-    assert df["bucket"].isin(BUCKET).all(), "Ada nilai bucket di luar 1, 2, 3, D"
-    assert not df.duplicated(["no_pinjaman", "bulan_ke"]).any(), "Ada data ganda pada (no_pinjaman, bulan_ke)"
+def siapkan_df_pinjaman(df: pd.DataFrame, col_id: str, col_periode: str, col_bucket: str) -> pd.DataFrame:
+    out = pd.DataFrame({
+        "no_pinjaman": df[col_id],
+        "bulan_ke": pd.to_numeric(df[col_periode], errors="coerce"),
+        "bucket": df[col_bucket].astype(str).str.strip().str.upper(),
+    }).dropna(subset=["no_pinjaman", "bulan_ke"])
+    out["bulan_ke"] = out["bulan_ke"].astype(int)
+    assert out["bucket"].isin(BUCKET).all(), "Ada nilai bucket di luar 1, 2, 3, D"
+    assert not out.duplicated(["no_pinjaman", "bulan_ke"]).any(), "Ada data ganda pada (ID, periode)"
+    return out
 
-    nxt = df[["no_pinjaman", "bulan_ke", "bucket"]].copy()
+
+def bangun_matriks_markov(df_norm: pd.DataFrame):
+    nxt = df_norm[["no_pinjaman", "bulan_ke", "bucket"]].copy()
     nxt["bulan_ke"] = nxt["bulan_ke"] - 1
-    pair = df.merge(nxt, on=["no_pinjaman", "bulan_ke"], suffixes=("_asal", "_tujuan"))
+    pair = df_norm.merge(nxt, on=["no_pinjaman", "bulan_ke"], suffixes=("_asal", "_tujuan"))
 
-    bulan = sorted(df["bulan_ke"].unique())[:-1]
+    bulan = sorted(df_norm["bulan_ke"].unique())[:-1]
     matriks = {}
     for t in bulan:
         p = pair[pair["bulan_ke"] == t]
@@ -85,6 +92,38 @@ def rekonstruksi(s: float, rata: pd.Series, v1: np.ndarray) -> pd.DataFrame:
     out = pd.DataFrame(P, index=ASAL, columns=BUCKET)
     out.loc["D"] = [0.0, 0.0, 0.0, 1.0]
     return out
+
+
+def evaluasi_rekonstruksi_svd(bulan, matriks, X_svd, rata, v1, skor):
+    hasil_prob = np.array([rekonstruksi(float(s), rata, v1).loc[ASAL].values.ravel() for s in skor])
+    selisih_prob = pd.DataFrame(np.abs(hasil_prob - X_svd.values), index=bulan, columns=LABEL)
+    aktif = X_svd.std() > 0
+    rata_selisih_aktif = float(selisih_prob.loc[:, aktif].values.mean()) if aktif.any() else 0.0
+    mae_prob = float(selisih_prob.values.mean())
+    rmse_prob = float(np.sqrt(np.mean((hasil_prob - X_svd.values) ** 2)))
+
+    err_jml_rows = []
+    for t in bulan:
+        mat_awal = matriks[t].astype(float)
+        P_rec = rekonstruksi(float(skor.loc[t]), rata, v1)
+        N_asal = mat_awal.sum(axis=1)
+        mat_rec_jml = P_rec.mul(N_asal, axis=0)
+        diff_jml = (mat_rec_jml - mat_awal).loc[ASAL, BUCKET].values
+        err_jml_rows.append({
+            "dari_bulan": int(t),
+            "ke_bulan": int(t) + 1,
+            "MAE_jumlah": float(np.abs(diff_jml).mean()),
+            "RMSE_jumlah": float(np.sqrt(np.mean(diff_jml ** 2))),
+            "MAE_prob_aktif": float(selisih_prob.loc[t, aktif].mean()) if aktif.any() else 0.0,
+        })
+    df_err_periode = pd.DataFrame(err_jml_rows)
+    return {
+        "rata_selisih_aktif": rata_selisih_aktif,
+        "mae_prob": mae_prob,
+        "rmse_prob": rmse_prob,
+        "selisih_prob": selisih_prob,
+        "err_periode": df_err_periode,
+    }
 
 
 # =====================================================================
@@ -314,10 +353,10 @@ def _logistik(y, h):
 @st.cache_data(show_spinner=False)
 def jalankan_proyeksi_makro(
     data: pd.DataFrame, horizon: int, uji: int, z_val: float,
-    max_p: int, max_q: int, max_sp: int, max_sq: int, arah_tuple: tuple
+    max_p: int, max_q: int, max_sp: int, max_sq: int, max_diff: int, arah_tuple: tuple
 ):
     arah = dict(arah_tuple)
-    cfg = dict(max_p=max_p, max_q=max_q, max_sp=max_sp, max_sq=max_sq, max_diff=3)
+    cfg = dict(max_p=max_p, max_q=max_q, max_sp=max_sp, max_sq=max_sq, max_diff=max_diff)
 
     def semua_metode(train, h):
         hasil, detail = {}, {}
@@ -422,6 +461,17 @@ def buat_excel_proyeksi(evaluasi, skenario, parameter, pilihan, df_proyeksi_matr
     return buf.getvalue()
 
 
+def baca_excel_makro(file, sheet_name: str | None, col_index: str | None) -> pd.DataFrame:
+    df_m = pd.read_excel(file, sheet_name=sheet_name if sheet_name else 0)
+    if col_index and col_index in df_m.columns:
+        df_m = df_m.set_index(col_index)
+    else:
+        df_m = df_m.set_index(df_m.columns[0])
+    df_m.index = pd.DatetimeIndex(pd.to_datetime(df_m.index), freq="MS")
+    df_m.index.name = "bulan"
+    return df_m
+
+
 # =====================================================================
 # 4. APLIKASI STREAMLIT UTAMA
 # =====================================================================
@@ -430,41 +480,66 @@ def main():
     st.title("Dashboard Markov 4x4, SVD, Chow-Lin & Proyeksi Makro")
 
     with st.sidebar:
-        st.header("1. Upload Data")
-        csv_file = st.file_uploader("CSV Pinjaman (no_pinjaman, bulan_ke, bucket)", type=["csv"])
-        makro_raw_file = st.file_uploader("Excel Makro Mentah (makrokonomi.xlsx)", type=["xlsx"])
-        makro_bulanan_file = st.file_uploader(
-            "Atau Excel Makro Bulanan (makro_bulanan.xlsx)", type=["xlsx"]
-        )
+        st.header("1. Upload & Kolom Pinjaman")
+        csv_file = st.file_uploader("CSV Pinjaman", type=["csv"])
 
-        st.header("2. Parameter Proyeksi")
+        df_raw_pinjaman = None
+        col_id = col_periode = col_bucket = None
+        if csv_file is not None:
+            df_raw_pinjaman = pd.read_csv(csv_file)
+            cols_csv = list(df_raw_pinjaman.columns)
+            default_id = cols_csv.index("no_pinjaman") if "no_pinjaman" in cols_csv else 0
+            default_per = cols_csv.index("bulan_ke") if "bulan_ke" in cols_csv else min(1, len(cols_csv) - 1)
+            default_bkt = cols_csv.index("bucket") if "bucket" in cols_csv else min(2, len(cols_csv) - 1)
+
+            col_id = st.selectbox("Kolom ID Pinjaman", cols_csv, index=default_id)
+            col_periode = st.selectbox("Kolom Periode (t)", cols_csv, index=default_per)
+            col_bucket = st.selectbox("Kolom Bucket", cols_csv, index=default_bkt)
+
+        st.header("2. Upload & Indeks Makro")
+        makro_raw_file = st.file_uploader("Excel Makro Mentah (makrokonomi.xlsx)", type=["xlsx"])
+        makro_bulanan_file = st.file_uploader("Atau Excel Makro Bulanan (makro_bulanan.xlsx)", type=["xlsx"])
+
+        data_makro = None
+        info_frek = None
+        ringkasan_cl = None
+
+        if makro_bulanan_file is not None:
+            xl_b = pd.ExcelFile(makro_bulanan_file)
+            sheet_b = st.selectbox(
+                "Sheet Makro Bulanan",
+                xl_b.sheet_names,
+                index=xl_b.sheet_names.index("Data_Bulanan") if "Data_Bulanan" in xl_b.sheet_names else 0,
+            )
+            preview_b = pd.read_excel(makro_bulanan_file, sheet_name=sheet_b, nrows=5)
+            idx_b = st.selectbox("Kolom Indeks Tanggal (Bulanan)", list(preview_b.columns), index=0)
+            data_makro = baca_excel_makro(makro_bulanan_file, sheet_b, idx_b)
+        elif makro_raw_file is not None:
+            xl_r = pd.ExcelFile(makro_raw_file)
+            sheet_r = st.selectbox("Sheet Makro Mentah", xl_r.sheet_names, index=0)
+            preview_r = pd.read_excel(makro_raw_file, sheet_name=sheet_r, nrows=5)
+            idx_r = st.selectbox("Kolom Indeks Tanggal (Mentah)", list(preview_r.columns), index=0)
+            makro_raw = baca_excel_makro(makro_raw_file, sheet_r, idx_r)
+            assert makro_raw.notna().all().all(), "Ada data kosong pada file makro mentah"
+            data_makro, info_frek, ringkasan_cl = jalankan_chow_lin(makro_raw)
+
+        st.header("3. Parameter Proyeksi")
         horizon = st.slider("HORIZON (bulan)", 1, 24, 12)
         uji = st.slider("UJI backtest (bulan)", 1, 24, 12)
         z_val = st.number_input("Z skenario", 0.5, 3.0, 1.2816, step=0.05)
         max_p = st.selectbox("MAX_P / MAX_Q", [1, 2, 3], index=1)
+        max_diff = st.selectbox("MAX_DIFF (max differencing)", [1, 2, 3, 4], index=2)
+        max_sp = st.selectbox("MAX_SP (max seasonal p)", [0, 1, 2], index=1)
+        max_sq = st.selectbox("MAX_SQ (max seasonal q)", [0, 1, 2], index=1)
         lag_skor = st.selectbox("Lag Makro ke Skor SVD", [0, 1, 2, 3], index=0)
 
-    if csv_file is None:
+    if df_raw_pinjaman is None:
         st.info("Upload **CSV Pinjaman** di sidebar untuk memulai analisis Markov & SVD.")
         return
 
-    df_pinjaman = pd.read_csv(csv_file, dtype={"bucket": str})
+    df_pinjaman = siapkan_df_pinjaman(df_raw_pinjaman, col_id, col_periode, col_bucket)
     bulan, matriks = bangun_matriks_markov(df_pinjaman)
     X_svd, rata, v1, skor, var_ratio, batas_bawah, batas_atas = fit_svd(bulan, matriks)
-
-    # Siapkan data makro (prioritas: makro_bulanan_file -> chow-lin dari makro_raw_file)
-    data_makro = None
-    info_frek = None
-    ringkasan_cl = None
-
-    if makro_bulanan_file is not None:
-        data_makro = pd.read_excel(makro_bulanan_file, sheet_name="Data_Bulanan", index_col=0)
-        data_makro.index = pd.DatetimeIndex(pd.to_datetime(data_makro.index), freq="MS")
-    elif makro_raw_file is not None:
-        makro_raw = pd.read_excel(makro_raw_file, index_col=0)
-        makro_raw.index = pd.DatetimeIndex(pd.to_datetime(makro_raw.index), freq="MS")
-        assert makro_raw.notna().all().all(), "Ada data kosong pada file makro mentah"
-        data_makro, info_frek, ringkasan_cl = jalankan_chow_lin(makro_raw)
 
     tab_markov, tab_svd, tab_chowlin, tab_model_skor, tab_proyeksi = st.tabs([
         "1. Markov 4x4",
@@ -482,6 +557,47 @@ def main():
         c2.metric("Total Observasi Transisi", int(matriks_total.values.sum()))
         c3.metric("Variasi SVD Komponen 1", f"{var_ratio:.1%}")
 
+        st.subheader("Bar Chart Jumlah Bucket")
+        mode_bar = st.radio(
+            "Tampilan Bar Chart",
+            ["Total Seluruh Periode", "Per Periode (Stacked)", "Pilih 1 Periode"],
+            horizontal=True,
+        )
+        if mode_bar == "Total Seluruh Periode":
+            counts_bucket = df_pinjaman["bucket"].value_counts().reindex(BUCKET, fill_value=0)
+            fig_bar = go.Figure(
+                data=[go.Bar(x=counts_bucket.index, y=counts_bucket.values, text=counts_bucket.values, textposition="auto")]
+            )
+            fig_bar.update_layout(xaxis_title="Bucket", yaxis_title="Jumlah Rekening", height=340)
+            st.plotly_chart(fig_bar, use_container_width=True)
+        elif mode_bar == "Per Periode (Stacked)":
+            piv = (
+                df_pinjaman.groupby(["bulan_ke", "bucket"])
+                .size()
+                .unstack(fill_value=0)
+                .reindex(columns=BUCKET, fill_value=0)
+            )
+            fig_bar = go.Figure()
+            for b in BUCKET:
+                fig_bar.add_trace(go.Bar(x=piv.index, y=piv[b], name=f"Bucket {b}"))
+            fig_bar.update_layout(
+                barmode="stack", xaxis_title=col_periode, yaxis_title="Jumlah Rekening", height=360
+            )
+            st.plotly_chart(fig_bar, use_container_width=True)
+        else:
+            p_bar = st.selectbox("Pilih Periode Bucket", sorted(df_pinjaman["bulan_ke"].unique()))
+            sub_b = df_pinjaman[df_pinjaman["bulan_ke"] == p_bar]["bucket"].value_counts().reindex(BUCKET, fill_value=0)
+            fig_bar = go.Figure(
+                data=[go.Bar(x=sub_b.index, y=sub_b.values, text=sub_b.values, textposition="auto")]
+            )
+            fig_bar.update_layout(
+                title=f"Jumlah Bucket Periode {p_bar}",
+                xaxis_title="Bucket",
+                yaxis_title="Jumlah Rekening",
+                height=340,
+            )
+            st.plotly_chart(fig_bar, use_container_width=True)
+
         st.subheader("Matriks Gabungan Seluruh Bulan")
         st.dataframe(matriks_total, use_container_width=True)
 
@@ -498,17 +614,51 @@ def main():
 
         fig_skor = go.Figure()
         fig_skor.add_trace(go.Scatter(x=skor.index, y=skor.values, mode="lines+markers", name="Skor SVD"))
-        fig_skor.update_layout(title="Skor SVD per Bulan (positif = memburuk)", height=340)
+        fig_skor.update_layout(title="Skor SVD per Bulan (positif = memburuk)", height=320)
         st.plotly_chart(fig_skor, use_container_width=True)
 
-        s_rek = st.slider(
-            "Simulasi Skor SVD untuk Rekonstruksi Matriks",
-            min_value=float(max(batas_bawah, skor.min() * 1.5)) if np.isfinite(batas_bawah) else float(skor.min() * 1.5),
-            max_value=float(min(batas_atas, skor.max() * 1.5)) if np.isfinite(batas_atas) else float(skor.max() * 1.5),
-            value=float(np.clip(skor.iloc[-1], batas_bawah, batas_atas)),
-            step=0.05,
-        )
-        st.dataframe(rekonstruksi(s_rek, rata, v1).round(4), use_container_width=True)
+        st.subheader("Hasil Skor SVD Keseluruhan")
+        df_skor_all = pd.DataFrame({
+            "dari_bulan": [int(t) for t in bulan],
+            "ke_bulan": [int(t) + 1 for t in bulan],
+            "skor_svd": skor.values,
+        })
+        st.dataframe(df_skor_all.round(4), use_container_width=True)
+
+        st.subheader("Rekonstruksi Matriks Jumlah Bucket (vs Matriks Awal)")
+        opsi_skor = {
+            f"Bulan {int(t)} -> {int(t) + 1} (skor={float(skor.loc[t]):.4f})": int(t)
+            for t in bulan
+        }
+        label_pilih = st.selectbox("Pilih Skor SVD yang Didapatkan", list(opsi_skor.keys()), index=len(opsi_skor) - 1)
+        t_skor = opsi_skor[label_pilih]
+        s_pilih = float(skor.loc[t_skor])
+
+        mat_awal = matriks[t_skor].astype(float)
+        P_rec = rekonstruksi(s_pilih, rata, v1)
+        N_asal = mat_awal.sum(axis=1)
+        mat_rec_jumlah = P_rec.mul(N_asal, axis=0)
+
+        col_m1, col_m2 = st.columns(2)
+        with col_m1:
+            st.caption(f"Matriks Awal (Jumlah Bucket, {t_skor} -> {t_skor + 1})")
+            st.dataframe(mat_awal.round(0), use_container_width=True)
+        with col_m2:
+            st.caption(f"Matriks Rekonstruksi (Jumlah Bucket, skor={s_pilih:.4f})")
+            st.dataframe(mat_rec_jumlah.round(1), use_container_width=True)
+
+        st.subheader("Evaluasi Error Rekonstruksi SVD")
+        eval_svd = evaluasi_rekonstruksi_svd(bulan, matriks, X_svd, rata, v1, skor)
+        e1, e2, e3 = st.columns(3)
+        e1.metric("Rata-rata Selisih Prob (Aktif)", f"{eval_svd['rata_selisih_aktif']:.2%}")
+        e2.metric("MAE Probabilitas", f"{eval_svd['mae_prob']:.4f}")
+        e3.metric("RMSE Probabilitas", f"{eval_svd['rmse_prob']:.4f}")
+
+        st.caption("Error Rekonstruksi per Periode (Jumlah & Probabilitas)")
+        st.dataframe(eval_svd["err_periode"].round(4), use_container_width=True)
+
+        st.caption("Selisih Absolut Probabilitas per Sel (t -> t+1)")
+        st.dataframe(eval_svd["selisih_prob"].round(4), use_container_width=True)
 
     # ---------------- TAB 3: CHOW-LIN ----------------
     with tab_chowlin:
@@ -578,8 +728,9 @@ def main():
                     float(z_val),
                     int(max_p),
                     int(max_p),
-                    1,
-                    1,
+                    int(max_sp),
+                    int(max_sq),
+                    int(max_diff),
                     tuple(sorted(arah.items())),
                 )
 
