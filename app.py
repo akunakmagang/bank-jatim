@@ -704,7 +704,7 @@ def main():
                 fig_fit.update_layout(height=340)
                 st.plotly_chart(fig_fit, use_container_width=True)
 
-    # ---------------- TAB 5: PROYEKSI ----------------
+# ---------------- TAB 5: PROYEKSI ----------------
     with tab_proyeksi:
         if data_makro is None:
             st.info("Upload `makro_bulanan.xlsx` atau `makrokonomi.xlsx` di sidebar untuk menjalankan tab Proyeksi.")
@@ -722,33 +722,57 @@ def main():
                     if pilih != "AUTO":
                         pilihan[v] = pilih
 
-            # Tombol pemicu + simpan ke session_state
-            if st.button("Jalankan Proyeksi", type="primary"):
-                with st.spinner("Menghitung backtest & proyeksi multi-model..."):
-                    evaluasi, skenario, parameter = jalankan_proyeksi_makro(
-                        data_makro,
-                        int(horizon),
-                        int(uji),
-                        float(z_val),
-                        int(max_p),
-                        int(max_p),
-                        int(max_sp),
-                        int(max_sq),
-                        int(max_diff),
-                        tuple(sorted(arah.items())),
-                    )
-                    st.session_state["hasil_proyeksi"] = {
-                        "evaluasi": evaluasi,
-                        "skenario": skenario,
-                        "parameter": parameter,
-                    }
+            makro_sig = (
+                tuple(data_makro.columns),
+                str(data_makro.index[0]),
+                str(data_makro.index[-1]),
+                len(data_makro),
+                int(horizon),
+                int(uji),
+                float(z_val),
+                int(max_p),
+                int(max_sp),
+                int(max_sq),
+                int(max_diff),
+                tuple(sorted(arah.items())),
+            )
 
-            if "hasil_proyeksi" not in st.session_state:
-                st.info("Atur parameter di sidebar/konfigurasi di atas, lalu klik **Jalankan Proyeksi**.")
+            klik_jalan = st.button("Jalankan Proyeksi", type="primary")
+            if klik_jalan:
+                try:
+                    with st.spinner("Menghitung backtest & proyeksi multi-model..."):
+                        data_clean = data_makro.select_dtypes(include=[np.number]).dropna(how="all")
+                        evaluasi, skenario, parameter = jalankan_proyeksi_makro(
+                            data_clean,
+                            int(horizon),
+                            int(uji),
+                            float(z_val),
+                            int(max_p),
+                            int(max_p),
+                            int(max_sp),
+                            int(max_sq),
+                            int(max_diff),
+                            tuple(sorted(arah.items())),
+                        )
+                        st.session_state["hasil_proyeksi"] = {
+                            "sig": makro_sig,
+                            "evaluasi": evaluasi,
+                            "skenario": skenario,
+                            "parameter": parameter,
+                        }
+                except Exception as e:
+                    st.error(f"Gagal menjalankan proyeksi: {e}")
+
+            hasil_state = st.session_state.get("hasil_proyeksi")
+            if not hasil_state:
+                st.info("Klik **Jalankan Proyeksi** untuk menghitung backtest, skenario, dan matriks Markov.")
             else:
-                evaluasi = st.session_state["hasil_proyeksi"]["evaluasi"]
-                skenario = st.session_state["hasil_proyeksi"]["skenario"]
-                parameter = st.session_state["hasil_proyeksi"]["parameter"]
+                if hasil_state.get("sig") != makro_sig:
+                    st.warning("Parameter atau data makro berubah sejak perhitungan terakhir. Klik **Jalankan Proyeksi** lagi untuk memperbarui, atau lihat hasil sebelumnya di bawah.")
+
+                evaluasi = hasil_state["evaluasi"]
+                skenario = hasil_state["skenario"]
+                parameter = hasil_state["parameter"]
 
                 st.subheader("Evaluasi Backtest (RMSE, MAE, MAPE_%)")
                 st.dataframe(evaluasi.round(3), use_container_width=True)
@@ -757,10 +781,12 @@ def main():
                 fig_cols = st.columns(2)
                 met_ref = {}
                 for i, v in enumerate(data_makro.columns):
-                    met = pilihan.get(v) or evaluasi[
-                        (evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")
-                    ].sort_values("RMSE")["metode"].iloc[0]
+                    sub_ev = evaluasi[(evaluasi["variabel"] == v) & (evaluasi["metode"] != "NAIVE")]
+                    if sub_ev.empty:
+                        sub_ev = evaluasi[evaluasi["variabel"] == v]
+                    met = pilihan.get(v) or sub_ev.sort_values("RMSE")["metode"].iloc[0]
                     met_ref[v] = met
+
                     s = skenario[(skenario["variabel"] == v) & (skenario["metode"] == met)]
                     fig = go.Figure()
                     fig.add_trace(go.Scatter(x=data_makro.index, y=data_makro[v], name="Historis", line=dict(color="black")))
@@ -813,7 +839,3 @@ def main():
                     file_name="proyeksi_makro.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
-
-
-if __name__ == "__main__":
-    main()
