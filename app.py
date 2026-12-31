@@ -533,7 +533,78 @@ def _logistik(y, h):
     return dict(mean=pd.Series(hasil, idx), se=pd.Series(skala * np.sqrt(np.arange(1, h + 1)), idx),
                 lag=L, C=C, intercept=m.intercept_[0], koef=m.coef_[0])
 
+@st.cache_data(show_spinner=False)
+def fit_semua_model_proyeksi(
+    data: pd.DataFrame, horizon: int, uji: int,
+    max_p: int, max_q: int, max_sp: int, max_sq: int, max_diff: int
+):
+    cfg = dict(max_p=max_p, max_q=max_q, max_sp=max_sp, max_sq=max_sq, max_diff=max_diff)
 
+    def semua_metode(train, h):
+        hasil, detail = {}, {}
+        for nama, namax, musiman in [("ARIMA", "ARIMAX", False), ("SARIMA", "SARIMAX", True)]:
+            z, mu, sd, uni = _model_univariat(train, h, musiman, **cfg)
+            for label, obj in [(nama, uni), (namax, _model_eksogen(z, uni, h))]:
+                detail[label] = obj
+                hasil[label] = {v: (obj[v]["mean"] * sd[v] + mu[v], obj[v]["se"] * sd[v]) for v in train}
+        detail["LOGISTIK"] = {v: _logistik(train[v], h) for v in train}
+        hasil["LOGISTIK"] = {v: (d["mean"], d["se"]) for v, d in detail["LOGISTIK"].items()}
+        idx = pd.date_range(train.index[-1], periods=h + 1, freq="MS")[1:]
+        hasil["NAIVE"] = {
+            v: (
+                pd.Series(train[v].iloc[-1], idx),
+                pd.Series(train[v].diff().std() * np.sqrt(np.arange(1, h + 1)), idx),
+            )
+            for v in train
+        }
+        return hasil, detail
+
+    uji_efektif = min(uji, max(1, len(data) // 4))
+    h_uji, _ = semua_metode(data.iloc[:-uji_efektif], uji_efektif)
+    aktual = data.iloc[-uji_efektif:]
+
+    baris = []
+    for met, isi in h_uji.items():
+        for v, (f, _) in isi.items():
+            e = aktual[v].values - f.values
+            denom = np.where(aktual[v].values == 0, np.nan, aktual[v].values)
+            mape = float(np.mean(np.abs(e / denom)) * 100)
+            baris.append((v, met, float(np.sqrt(np.mean(e ** 2))), float(np.mean(np.abs(e))), mape))
+    evaluasi = pd.DataFrame(baris, columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"]).sort_values(
+        ["variabel", "RMSE"]
+    )
+
+    hasil, detail = semua_metode(data, horizon)
+    param_rows = []
+    for met, isi in detail.items():
+        for v, d in isi.items():
+            if met == "LOGISTIK":
+                info = f"lag={d['lag']}, C={d['C']}"
+                prm = [("intercept", d["intercept"], np.nan)] + [
+                    (f"d_lag{i + 1}", k, np.nan) for i, k in enumerate(d["koef"])
+                ]
+            elif met == "NAIVE":
+                continue
+            else:
+                info = f"order={d['order']}, seasonal={d['sorder']}, trend={d['trend']}"
+                if "x" in d:
+                    info += f", X={d['x']} (lag 1)"
+                m = d["model"]
+                prm = zip(m.params.index, m.params.values, m.pvalues.values)
+            param_rows += [(v, met, info, n, k, p) for n, k, p in prm]
+
+    parameter = pd.DataFrame(param_rows, columns=["variabel", "metode", "spesifikasi", "parameter", "nilai", "p_value"])
+    return evaluasi, hasil, parameter
+
+
+def rakit_skenario_dari_hasil(hasil: dict, z_val: float, arah: dict) -> pd.DataFrame:
+    skenario_rows = []
+    for met, isi in hasil.items():
+        for v, (f, se) in isi.items():
+            a = arah.get(v, -1)
+            for t, m, s in zip(f.index, f.values, se.values):
+                skenario_rows.append((v, met, t, m + a * z_val * s, m, m - a * z_val * s))
+    return pd.DataFrame(skenario_rows, columns=["variabel", "metode", "bulan", "optimis", "moderat", "pesimis"])
 @st.cache_data(show_spinner=False)
 def jalankan_proyeksi_makro(
     data: pd.DataFrame, horizon: int, uji: int, z_val: float,
