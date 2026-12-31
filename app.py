@@ -1267,6 +1267,88 @@ def main():
                     file_name="proyeksi_makro.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
+                cb_cols = st.columns(2)
+            pakai_cache_fit = cb_cols[0].checkbox(
+                "Pakai cache fit (jika parameter & data sama)",
+                value=True,
+                key="cb_cache_fit_proyeksi",
+            )
+            hitung_backtest = cb_cols[1].checkbox(
+                "Hitung backtest semua model",
+                value=True,
+                key="cb_backtest_proyeksi",
+            )
+
+            klik_jalan = st.button("Jalankan Proyeksi", type="primary")
+            if klik_jalan:
+                try:
+                    data_clean = data_makro.select_dtypes(include=[np.number]).dropna(how="all")
+                    state_prev = st.session_state.get("hasil_proyeksi")
+
+                    progress_bar = st.progress(0, text="Menyiapkan fitting model...")
+                    status_txt = st.empty()
+
+                    fit_key = fit_sig + (bool(hitung_backtest),)
+
+                    if (
+                        pakai_cache_fit
+                        and state_prev
+                        and state_prev.get("fit_key") == fit_key
+                        and "hasil_raw" in state_prev
+                    ):
+                        status_txt.info("Memakai cache fit; merakit ulang skenario ARAH & Z.")
+                        evaluasi = state_prev["evaluasi"]
+                        hasil_raw = state_prev["hasil_raw"]
+                        parameter = state_prev["parameter"]
+                        progress_bar.progress(85, text="Merakit skenario...")
+                    else:
+                        cols_num = list(data_clean.columns)
+                        evaluasi_list, parameter_list, hasil_raw = [], [], {}
+
+                        for idx_v, v in enumerate(cols_num):
+                            status_txt.text(f"Fitting variabel {idx_v + 1}/{len(cols_num)}: {v}")
+                            ev_v, h_v, pr_v = fit_semua_model_proyeksi(
+                                data_clean[[v]],
+                                int(horizon),
+                                int(uji) if hitung_backtest else 0,
+                                int(max_p),
+                                int(max_p),
+                                int(max_sp),
+                                int(max_sq),
+                                int(max_diff),
+                            )
+                            if hitung_backtest:
+                                evaluasi_list.append(ev_v)
+                            parameter_list.append(pr_v)
+                            for met, isi in h_v.items():
+                                hasil_raw.setdefault(met, {}).update(isi)
+                            pct = int(((idx_v + 1) / max(1, len(cols_num))) * 85)
+                            progress_bar.progress(pct, text=f"Selesai fitting {v} ({pct}%)")
+
+                        evaluasi = (
+                            pd.concat(evaluasi_list, ignore_index=True).sort_values(["variabel", "RMSE"])
+                            if evaluasi_list
+                            else pd.DataFrame(columns=["variabel", "metode", "RMSE", "MAE", "MAPE_%"])
+                        )
+                        parameter = pd.concat(parameter_list, ignore_index=True)
+
+                    status_txt.text("Merakit skenario optimis, moderat, dan pesimis...")
+                    skenario = rakit_skenario_dari_hasil(hasil_raw, float(z_val), arah)
+                    progress_bar.progress(100, text="Proyeksi selesai.")
+                    status_txt.empty()
+
+                    st.session_state["hasil_proyeksi"] = {
+                        "fit_sig": fit_sig,
+                        "fit_key": fit_key,
+                        "sig": makro_sig,
+                        "hasil_raw": hasil_raw,
+                        "evaluasi": evaluasi,
+                        "skenario": skenario,
+                        "parameter": parameter,
+                        "source": "live",
+                    }
+                except Exception as e:
+                    st.error(f"Gagal menjalankan proyeksi: {e}")
     # ---------------- TAB 6: CCI & KORELASI MAKRO ----------------
     with tab_cci:
         st.subheader("Credit Condition Index (CCI) & Korelasi Makroekonomi")
